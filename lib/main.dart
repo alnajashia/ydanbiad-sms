@@ -116,6 +116,12 @@ class LogEntry {
   });
 }
 
+/// True when two log entries say exactly the same thing, so a state
+/// that repeats every poll (blocked, waiting, offline) is logged
+/// once with its latest time instead of flooding «آخر العمليات».
+bool isSameLogEntry(LogEntry a, LogEntry b) =>
+    a.title == b.title && a.detail == b.detail && a.isError == b.isError;
+
 class GatewayHomePage extends StatefulWidget {
   const GatewayHomePage({
     super.key,
@@ -291,19 +297,32 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
         _approved = false;
         _pendingApproval = true;
       });
+      _addLog('بانتظار سماح مدير النظام', gatewayAuthMessage(e.kind));
       _startApprovalPolling();
     } else {
-      await _secureStorage.delete(key: _kDeviceToken);
-      _client.deviceToken = '';
+      // A rejected connection key is not a logout and not a block:
+      // keep the stored device session, just say what happened.
+      if (e.kind != GatewayAuthKind.gatewayKeyRejected) {
+        await _secureStorage.delete(key: _kDeviceToken);
+        _client.deviceToken = '';
+      }
       if (!mounted) return;
       setState(() {
         _running = false;
         _approved = false;
         _pendingApproval = false;
-        if (e.kind == GatewayAuthKind.deviceMismatch) {
-          _loginError = 'هذا الحساب مرتبط بهاتف آخر، راجع مدير النظام';
-        }
+        _loginError = gatewayAuthMessage(e.kind);
       });
+      _addLog(
+        switch (e.kind) {
+          GatewayAuthKind.gatewayKeyRejected => 'تعذر التحقق من اتصال التطبيق',
+          GatewayAuthKind.deviceMismatch => 'هذا الحساب مرتبط بهاتف آخر',
+          GatewayAuthKind.invalidCredentials => 'بيانات دخول الجهاز غير صحيحة',
+          _ => 'يلزم تسجيل دخول الجهاز',
+        },
+        gatewayAuthMessage(e.kind),
+        isError: true,
+      );
     }
   }
 
@@ -370,10 +389,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     } on GatewayAuthException catch (e) {
       _passwordController.clear();
       if (mounted) {
-        setState(() =>
-            _loginError = e.kind == GatewayAuthKind.deviceMismatch
-                ? 'هذا الحساب مرتبط بهاتف آخر، راجع مدير النظام'
-                : 'اسم المستخدم أو كلمة المرور غير صحيحة.');
+        setState(() => _loginError = gatewayAuthMessage(e.kind));
       }
     } on GatewayBlockedException catch (e) {
       _passwordController.clear();
@@ -411,15 +427,15 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
 
   void _addLog(String title, String detail, {bool isError = false}) {
     if (!mounted) return;
+    final entry = LogEntry(
+        time: DateTime.now(), title: title, detail: detail, isError: isError);
     setState(() {
-      _logs.insert(
-          0,
-          LogEntry(
-              time: DateTime.now(),
-              title: title,
-              detail: detail,
-              isError: isError));
-      if (_logs.length > 60) _logs.removeLast();
+      if (_logs.isNotEmpty && isSameLogEntry(_logs.first, entry)) {
+        _logs[0] = entry; // same state again: refresh its time only
+      } else {
+        _logs.insert(0, entry);
+        if (_logs.length > 60) _logs.removeLast();
+      }
     });
   }
 
