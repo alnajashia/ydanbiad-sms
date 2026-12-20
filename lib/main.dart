@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'config.dart';
 import 'services/device_identity.dart';
@@ -141,6 +142,20 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   bool _deletedByAdmin = false;
   int _pollCount = 0;
 
+  /// Session state: the device may not send until a correct staff
+  /// login AND approval by the system admin.
+  bool _checkingSession = true;
+  bool _approved = false;
+  bool _pendingApproval = false;
+  bool _loggingIn = false;
+  bool _showPassword = false;
+  String? _loginError;
+  Timer? _approvalTimer;
+  final _usernameController = TextEditingController();
+  final _passwordController = TextEditingController();
+  static const _secureStorage = FlutterSecureStorage();
+  static const _kDeviceToken = 'sms_device_token';
+
   String _deviceName = 'هاتف أندرويد';
 
   /// Name shown for this device; the system admin may rename it, and
@@ -182,6 +197,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   @override
   void dispose() {
     _timer?.cancel();
+    _approvalTimer?.cancel();
+    _usernameController.dispose();
+    _passwordController.dispose();
     _client.dispose();
     super.dispose();
   }
@@ -199,6 +217,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     final sims =
         perms ? await NativeSmsBridge.getSimCards() : const <SimCardInfo>[];
 
+    _client.deviceToken =
+        await _secureStorage.read(key: _kDeviceToken) ?? '';
+
     if (!mounted) return;
     setState(() {
       _hasPerms = perms;
@@ -207,6 +228,179 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
           ? 'هاتف أندرويد'
           : device.trim();
       _sims = sims;
+    });
+    await _restoreSession();
+  }
+
+  Future<void> _storeToken(String? token) async {
+    if (token == null || token.isEmpty) return;
+    _client.deviceToken = token;
+    await _secureStorage.write(key: _kDeviceToken, value: token);
+  }
+
+  /// With a stored token, ask the server whether this device is
+  /// approved. Without one, the login screen comes first.
+  Future<void> _restoreSession() async {
+    if (_client.deviceToken.isEmpty) {
+      if (mounted) setState(() => _checkingSession = false);
+      return;
+    }
+    try {
+      final registration = await _client.registerDevice(
+          deviceName: _deviceName, sims: _sims);
+      await _storeToken(registration.deviceToken);
+      if (!mounted) return;
+      _applyRegistration(registration);
+      setState(() {
+        _checkingSession = false;
+        _approved = registration.isApproved;
+        _pendingApproval = !registration.isApproved;
+      });
+      if (_pendingApproval) _startApprovalPolling();
+    } on GatewayAuthException catch (e) {
+      await _handleAuth(e);
+      if (mounted) setState(() => _checkingSession = false);
+    } on GatewayBlockedException catch (e) {
+      await _handleBlockedByAdmin(e.reason);
+      if (mounted) {
+        setState(() {
+          _checkingSession = false;
+          _approved = true; // show home with the blocked banner
+        });
+      }
+    } catch (_) {
+      // No connection right now: keep the stored session; starting
+      // sending re-checks approval with the server first.
+      if (mounted) {
+        setState(() {
+          _checkingSession = false;
+          _approved = true;
+        });
+      }
+    }
+  }
+
+  Future<void> _handleAuth(GatewayAuthException e) async {
+    _timer?.cancel();
+    _timer = null;
+    await NativeSmsBridge.stopForegroundService();
+    if (!mounted) return;
+    if (e.kind == GatewayAuthKind.pendingApproval) {
+      setState(() {
+        _running = false;
+        _approved = false;
+        _pendingApproval = true;
+      });
+      _startApprovalPolling();
+    } else {
+      await _secureStorage.delete(key: _kDeviceToken);
+      _client.deviceToken = '';
+      if (!mounted) return;
+      setState(() {
+        _running = false;
+        _approved = false;
+        _pendingApproval = false;
+        if (e.kind == GatewayAuthKind.deviceMismatch) {
+          _loginError = 'هذا الحساب مرتبط بهاتف آخر، راجع مدير النظام';
+        }
+      });
+    }
+  }
+
+  void _startApprovalPolling() {
+    _approvalTimer?.cancel();
+    _approvalTimer = Timer.periodic(
+        const Duration(seconds: 15), (_) => _checkApproval());
+  }
+
+  Future<void> _checkApproval() async {
+    try {
+      final registration = await _client.registerDevice(
+          deviceName: _deviceName, sims: _sims);
+      await _storeToken(registration.deviceToken);
+      if (!mounted) return;
+      _applyRegistration(registration);
+      if (registration.isApproved) {
+        _approvalTimer?.cancel();
+        setState(() {
+          _approved = true;
+          _pendingApproval = false;
+        });
+        _addLog('تمت الموافقة على هذا الجهاز',
+            'يمكنك الآن الضغط على «بدء الإرسال».');
+      }
+    } on GatewayAuthException catch (e) {
+      if (e.kind == GatewayAuthKind.loginRequired) {
+        _approvalTimer?.cancel();
+        await _handleAuth(e);
+      }
+    } on GatewayBlockedException catch (e) {
+      _approvalTimer?.cancel();
+      await _handleBlockedByAdmin(e.reason);
+      if (mounted) setState(() => _approved = true);
+    } catch (_) {
+      // Still waiting; the next check runs on its own.
+    }
+  }
+
+  Future<void> _login() async {
+    final username = _usernameController.text.trim();
+    final password = _passwordController.text;
+    if (username.isEmpty || password.isEmpty || _loggingIn) return;
+    setState(() {
+      _loggingIn = true;
+      _loginError = null;
+    });
+    try {
+      final registration = await _client.loginDevice(
+        username: username,
+        password: password,
+        deviceName: _deviceName,
+        sims: _sims,
+      );
+      _passwordController.clear(); // never keep the password
+      await _storeToken(registration.deviceToken);
+      if (!mounted) return;
+      _applyRegistration(registration);
+      setState(() {
+        _approved = registration.isApproved;
+        _pendingApproval = !registration.isApproved;
+      });
+      if (_pendingApproval) _startApprovalPolling();
+    } on GatewayAuthException catch (e) {
+      _passwordController.clear();
+      if (mounted) {
+        setState(() =>
+            _loginError = e.kind == GatewayAuthKind.deviceMismatch
+                ? 'هذا الحساب مرتبط بهاتف آخر، راجع مدير النظام'
+                : 'اسم المستخدم أو كلمة المرور غير صحيحة.');
+      }
+    } on GatewayBlockedException catch (e) {
+      _passwordController.clear();
+      await _handleBlockedByAdmin(e.reason);
+      if (mounted) setState(() => _approved = true);
+    } catch (_) {
+      if (mounted) {
+        setState(() =>
+            _loginError = 'تعذر الاتصال بنظام يد بيد. تأكد من الإنترنت ثم حاول من جديد.');
+      }
+    } finally {
+      if (mounted) setState(() => _loggingIn = false);
+    }
+  }
+
+  Future<void> _logout() async {
+    _timer?.cancel();
+    _timer = null;
+    _approvalTimer?.cancel();
+    await NativeSmsBridge.stopForegroundService();
+    await _secureStorage.delete(key: _kDeviceToken);
+    _client.deviceToken = '';
+    if (!mounted) return;
+    setState(() {
+      _running = false;
+      _approved = false;
+      _pendingApproval = false;
     });
   }
 
@@ -302,6 +496,8 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
       );
     } on GatewayBlockedException catch (e) {
       await _handleBlockedByAdmin(e.reason);
+    } on GatewayAuthException catch (e) {
+      await _handleAuth(e);
     } catch (e) {
       _addLog('تعذر الاتصال بنظام يد بيد', 'تأكد من الإنترنت ثم حاول من جديد.',
           isError: true);
@@ -331,9 +527,18 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
       final registration = await _client.registerDevice(
           deviceName: _deviceName, sims: _sims);
       if (!mounted) return;
+      await _storeToken(registration.deviceToken);
       _applyRegistration(registration);
+      if (!registration.isApproved) {
+        await _handleAuth(
+            const GatewayAuthException(GatewayAuthKind.pendingApproval));
+        return;
+      }
     } on GatewayBlockedException catch (e) {
       await _handleBlockedByAdmin(e.reason);
+      return;
+    } on GatewayAuthException catch (e) {
+      await _handleAuth(e);
       return;
     } catch (e) {
       _addLog('تعذر الاتصال بنظام يد بيد', 'تأكد من الإنترنت ثم حاول من جديد.',
@@ -445,6 +650,8 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
       }
     } on GatewayBlockedException catch (e) {
       await _handleBlockedByAdmin(e.reason);
+    } on GatewayAuthException catch (e) {
+      await _handleAuth(e);
     } catch (e) {
       _addLog('تعذر الاتصال مؤقتاً', 'سيحاول الهاتف من جديد تلقائياً.',
           isError: true);
@@ -470,8 +677,201 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     return 'الشريحة $slot — $carrier';
   }
 
+
+  Widget _buildLoginScreen(BuildContext context) {
+    const orange = Color(0xFFF05A1A);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final ink = isDark ? const Color(0xFFF3F4F6) : const Color(0xFF1F2430);
+    final muted = isDark ? const Color(0xFFB6BCC7) : const Color(0xFF6B7280);
+    final cardColor = isDark ? const Color(0xFF1E2128) : Colors.white;
+    final borderColor =
+        isDark ? const Color(0xFF333945) : const Color(0xFFF1E4DA);
+    final filled = _usernameController.text.trim().isNotEmpty &&
+        _passwordController.text.isNotEmpty;
+
+    InputDecoration fieldDecoration(String label, IconData icon,
+            {Widget? suffix}) =>
+        InputDecoration(
+          labelText: label,
+          prefixIcon: Icon(icon, color: orange),
+          suffixIcon: suffix,
+          border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(14)),
+          focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(14),
+              borderSide: const BorderSide(color: orange, width: 1.6)),
+        );
+
+    return Scaffold(
+      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 40, 16, 28),
+          children: [
+            Center(
+              child: Container(
+                width: 72,
+                height: 72,
+                decoration: BoxDecoration(
+                    color: orange, borderRadius: BorderRadius.circular(20)),
+                child: const Icon(Icons.sms_rounded,
+                    color: Colors.white, size: 38),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text('يدبيد مرسل الرسائل',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                    fontSize: 24, fontWeight: FontWeight.w900, color: ink)),
+            const SizedBox(height: 6),
+            Text('سجّل الدخول بالحساب الذي أعطاك إياه مدير النظام لربط هذا الهاتف.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 13.5, color: muted, height: 1.6)),
+            const SizedBox(height: 24),
+            Container(
+              padding: const EdgeInsets.all(18),
+              decoration: BoxDecoration(
+                color: cardColor,
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: borderColor),
+              ),
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    TextField(
+                      controller: _usernameController,
+                      onChanged: (_) => setState(() {}),
+                      textInputAction: TextInputAction.next,
+                      decoration: fieldDecoration(
+                          'اسم المستخدم',
+                          Icons.person_outline_rounded),
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: _passwordController,
+                      onChanged: (_) => setState(() {}),
+                      obscureText: !_showPassword,
+                      textInputAction: TextInputAction.done,
+                      onSubmitted: (_) => _login(),
+                      decoration: fieldDecoration(
+                        'كلمة المرور',
+                        Icons.lock_outline_rounded,
+                        suffix: IconButton(
+                          onPressed: () =>
+                              setState(() => _showPassword = !_showPassword),
+                          icon: Icon(
+                              _showPassword
+                                  ? Icons.visibility_off_outlined
+                                  : Icons.visibility_outlined,
+                              color: muted),
+                        ),
+                      ),
+                    ),
+                    if (_loginError != null) ...[
+                      const SizedBox(height: 12),
+                      Text(_loginError!,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFFDC2626))),
+                    ],
+                    const SizedBox(height: 18),
+                    FilledButton(
+                      onPressed: (filled && !_loggingIn) ? _login : null,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: orange,
+                        foregroundColor: Colors.white,
+                        disabledBackgroundColor: isDark
+                            ? const Color(0xFF3A4150)
+                            : const Color(0xFFE5E7EB),
+                        disabledForegroundColor: muted,
+                        padding: const EdgeInsets.symmetric(vertical: 16),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14)),
+                        textStyle: const TextStyle(
+                            fontSize: 15.5, fontWeight: FontWeight.w800),
+                      ),
+                      child: _loggingIn
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(
+                                  strokeWidth: 2, color: Colors.white))
+                          : const Text('تسجيل الدخول'),
+                    ),
+                  ]),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildWaitingScreen(BuildContext context) {
+    const orange = Color(0xFFF05A1A);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final ink = isDark ? const Color(0xFFF3F4F6) : const Color(0xFF1F2430);
+    final muted = isDark ? const Color(0xFFB6BCC7) : const Color(0xFF6B7280);
+    return Scaffold(
+      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+      body: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 40, 16, 28),
+          child: Column(children: [
+            const AppLottie(
+              asset: AppLottieAssets.phoneVerification,
+              size: 150,
+            ),
+            const SizedBox(height: 10),
+            Text('بانتظار سماح مدير النظام',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                    fontSize: 22, fontWeight: FontWeight.w900, color: ink)),
+            const SizedBox(height: 10),
+            Text(
+                'تم تسجيل الدخول بنجاح. لن يرسل هذا الهاتف أي رسالة حتى يوافق مدير النظام على هذا الجهاز، وسيعمل وحده بعد الموافقة.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 14, color: muted, height: 1.7)),
+            const SizedBox(height: 24),
+            FilledButton.icon(
+              onPressed: _checkApproval,
+              style: FilledButton.styleFrom(
+                backgroundColor: orange,
+                foregroundColor: Colors.white,
+                padding:
+                    const EdgeInsets.symmetric(vertical: 15, horizontal: 28),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14)),
+                textStyle: const TextStyle(
+                    fontSize: 15.5, fontWeight: FontWeight.w800),
+              ),
+              icon: const Icon(Icons.refresh_rounded),
+              label: const Text('التحقق من جديد'),
+            ),
+            const SizedBox(height: 12),
+            TextButton(
+              onPressed: _logout,
+              child: Text('تسجيل الخروج',
+                  style: TextStyle(color: muted, fontWeight: FontWeight.w700)),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (_checkingSession) {
+      return const Scaffold(
+          body: Center(child: CircularProgressIndicator()));
+    }
+    if (!_approved) {
+      return _pendingApproval
+          ? _buildWaitingScreen(context)
+          : _buildLoginScreen(context);
+    }
     final locked = _remoteConfig.lockSimSelection;
     final activeSlot = _effectiveSimSlot;
     const orange = Color(0xFFF05A1A);
@@ -539,6 +939,11 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                     Text(_displayName ?? _deviceName,
                         style: TextStyle(fontSize: 13, color: muted)),
                   ])),
+              IconButton(
+                onPressed: _logout,
+                tooltip: 'تسجيل الخروج',
+                icon: const Icon(Icons.logout_rounded, color: orange),
+              ),
               IconButton(
                 onPressed: widget.onCycleThemeMode,
                 tooltip: switch (widget.themeMode) {
