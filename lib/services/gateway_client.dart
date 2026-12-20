@@ -65,8 +65,20 @@ class GatewayClient {
   final String baseUrl;
   final String gatewayKey;
 
-  GatewayClient({required String baseUrl, required this.gatewayKey})
-      : baseUrl = baseUrl.replaceAll(RegExp(r'/+$'), '');
+  /// One persistent HTTP client reused for every request (connection
+  /// keep-alive across polls) instead of a fresh client per call.
+  final http.Client _httpClient;
+
+  GatewayClient({
+    required String baseUrl,
+    required this.gatewayKey,
+    http.Client? httpClient,
+  })  : baseUrl = baseUrl.replaceAll(RegExp(r'/+$'), ''),
+        _httpClient = httpClient ?? http.Client();
+
+  /// Closes the persistent HTTP client. Call when the owner is disposed;
+  /// the client must not be used afterwards.
+  void dispose() => _httpClient.close();
 
   Map<String, String> _headers(String deviceName) => {
         'Accept': 'application/json',
@@ -83,7 +95,7 @@ class GatewayClient {
       'device_name': deviceName,
       'available_sims': jsonEncode(sims.map((s) => s.toJson()).toList()),
     });
-    final res = await http.get(uri, headers: _headers(deviceName)).timeout(const Duration(seconds: 15));
+    final res = await _httpClient.get(uri, headers: _headers(deviceName)).timeout(const Duration(seconds: 15));
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw Exception('HTTP ${res.statusCode}: ${res.body}');
     }
@@ -101,7 +113,7 @@ class GatewayClient {
       'device_name': deviceName,
       'available_sims': jsonEncode(sims.map((s) => s.toJson()).toList()),
     });
-    final res = await http.get(uri, headers: _headers(deviceName)).timeout(const Duration(seconds: 15));
+    final res = await _httpClient.get(uri, headers: _headers(deviceName)).timeout(const Duration(seconds: 15));
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw Exception('HTTP ${res.statusCode}: ${res.body}');
     }
@@ -128,7 +140,7 @@ class GatewayClient {
       if (simSlot != null) 'sim_slot': simSlot,
       if (error != null && error.isNotEmpty) 'error': error,
     };
-    final res = await http
+    final res = await _httpClient
         .post(uri, headers: _headers(deviceName), body: jsonEncode(payload))
         .timeout(const Duration(seconds: 15));
     if (res.statusCode < 200 || res.statusCode >= 300) {
