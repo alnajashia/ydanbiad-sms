@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -18,8 +20,10 @@ void main() {
         isNull,
       );
       // Bare 401 (older server, no code) is the key check too.
-      expect(gatewayAuthKindForError(401, 'Unauthorized'),
-          GatewayAuthKind.gatewayKeyRejected);
+      expect(
+        gatewayAuthKindForError(401, 'Unauthorized'),
+        GatewayAuthKind.gatewayKeyRejected,
+      );
       expect(
         gatewayAuthKindForError(503, '{"code":"gateway_key_not_configured"}'),
         GatewayAuthKind.gatewayKeyRejected,
@@ -58,11 +62,12 @@ void main() {
     });
 
     test('every auth state has its own Arabic message', () {
-      final messages =
-          GatewayAuthKind.values.map(gatewayAuthMessage).toSet();
+      final messages = GatewayAuthKind.values.map(gatewayAuthMessage).toSet();
       expect(messages.length, GatewayAuthKind.values.length);
-      expect(gatewayAuthMessage(GatewayAuthKind.gatewayKeyRejected),
-          isNot(contains('أوقف مدير النظام')));
+      expect(
+        gatewayAuthMessage(GatewayAuthKind.gatewayKeyRejected),
+        isNot(contains('أوقف مدير النظام')),
+      );
     });
   });
 
@@ -101,31 +106,39 @@ void main() {
       );
       // String seconds and a missing duration both still count down.
       expect(
-        gatewayTooManyAttemptsForError(429, '{"retry_after_seconds":"12"}')!
-            .retryAfterSeconds,
+        gatewayTooManyAttemptsForError(
+          429,
+          '{"retry_after_seconds":"12"}',
+        )!.retryAfterSeconds,
         12,
       );
       expect(
-        gatewayTooManyAttemptsForError(429, 'Too Many Attempts.')!
-            .retryAfterSeconds,
+        gatewayTooManyAttemptsForError(
+          429,
+          'Too Many Attempts.',
+        )!.retryAfterSeconds,
         gatewayDefaultLoginWaitSeconds,
       );
     });
 
     test('only 429 is a login stop, and the wait is clamped', () {
       expect(
-          gatewayTooManyAttemptsForError(
-              401, '{"code":"invalid_credentials"}'),
-          isNull);
+        gatewayTooManyAttemptsForError(401, '{"code":"invalid_credentials"}'),
+        isNull,
+      );
       expect(gatewayTooManyAttemptsForError(403, '{}'), isNull);
       expect(
-        gatewayTooManyAttemptsForError(429, '{"retry_after_seconds":0}')!
-            .retryAfterSeconds,
+        gatewayTooManyAttemptsForError(
+          429,
+          '{"retry_after_seconds":0}',
+        )!.retryAfterSeconds,
         1,
       );
       expect(
-        gatewayTooManyAttemptsForError(429, '{"retry_after_seconds":999999}')!
-            .retryAfterSeconds,
+        gatewayTooManyAttemptsForError(
+          429,
+          '{"retry_after_seconds":999999}',
+        )!.retryAfterSeconds,
         24 * 60 * 60,
       );
     });
@@ -134,17 +147,23 @@ void main() {
       final until = DateTime(2026, 12, 20, 17, 5);
       expect(
           loginWaitRemainingSeconds(
-              until, until.subtract(const Duration(seconds: 45))),
-          45);
+          until,
+          until.subtract(const Duration(seconds: 45)),
+        ),
+        45,
+      );
       expect(
           loginWaitRemainingSeconds(
-              until, until.subtract(const Duration(milliseconds: 1500))),
-          2);
+          until,
+          until.subtract(const Duration(milliseconds: 1500)),
+        ),
+        2,
+      );
       expect(loginWaitRemainingSeconds(until, until), 0);
       expect(
-          loginWaitRemainingSeconds(
-              until, until.add(const Duration(seconds: 3))),
-          0);
+        loginWaitRemainingSeconds(until, until.add(const Duration(seconds: 3))),
+        0,
+      );
     });
 
     test('Arabic wait message tells the duration and updates', () {
@@ -194,9 +213,251 @@ void main() {
           deviceName: 'test',
           sims: const [],
         ),
-        throwsA(isA<GatewayTooManyAttemptsException>()
-            .having((e) => e.retryAfterSeconds, 'retryAfterSeconds', 120)),
+        throwsA(
+          isA<GatewayTooManyAttemptsException>().having(
+            (e) => e.retryAfterSeconds,
+            'retryAfterSeconds',
+            120,
+          ),
+        ),
       );
+    });
+  });
+
+  group('rate limit on every gateway request', () {
+    GatewayClient clientReturning(
+      int status,
+      String body, {
+      Map<String, String> headers = const {},
+    }) => GatewayClient(
+      baseUrl: 'https://example.invalid/api',
+      gatewayKey: 'test-key',
+      httpClient: MockClient(
+        (request) async => http.Response(
+          body,
+          status,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            ...headers,
+          },
+        ),
+      ),
+    );
+
+    final throttleBody = jsonEncode({
+      'code': 'too_many_requests',
+      'message': 'طلبات كثيرة في وقت قصير، انتظر قليلاً.',
+      'retry_after_seconds': 90,
+    });
+
+    test(
+      '429 polling/register/report/config is a rate limit, not internet',
+      () async {
+        final calls = <Future<dynamic> Function(GatewayClient)>[
+          (c) => c.fetchPending(deviceName: 'test', sims: const []),
+          (c) => c.fetchConfig(deviceName: 'test', sims: const []),
+          (c) => c.registerDevice(deviceName: 'test', sims: const []),
+          (c) => c.reportResult(messageId: 1, sent: true, deviceName: 'test'),
+        ];
+        for (final call in calls) {
+          final client = clientReturning(
+            429,
+            throttleBody,
+            headers: {'retry-after': '90'},
+          );
+          addTearDown(client.dispose);
+          await expectLater(
+            call(client),
+            throwsA(
+              isA<GatewayRateLimitException>()
+                  .having((e) => e.retryAfterSeconds, 'seconds', 90)
+                  .having(
+                    (e) => e.serverMessage,
+                    'serverMessage',
+                    contains('طلبات كثيرة'),
+                  ),
+            ),
+          );
+        }
+      },
+    );
+
+    test('rate-limit message keeps server Arabic and counts down live', () {
+      final message = rateLimitWaitMessageArabic(
+        90,
+        serverMessage: 'طلبات كثيرة في وقت قصير، انتظر قليلاً.',
+      );
+      expect(message, contains('طلبات كثيرة'));
+      expect(message, contains('دقيقة واحدة و30 ثانية'));
+      expect(message, isNot(contains('الإنترنت')));
+      expect(rateLimitWaitMessageArabic(89), contains('دقيقة واحدة و29 ثانية'));
+      expect(
+        gatewayErrorTitleArabic(
+          const GatewayRateLimitException(retryAfterSeconds: 5),
+        ),
+        contains('كثرة الطلبات'),
+      );
+    });
+
+    test('Retry-After as HTTP date still gives a wait', () {
+      final now = DateTime.now().toUtc();
+      final error = gatewayRateLimitForError(
+        429,
+        '{}',
+        retryAfterHeader: HttpDate.format(
+          now.add(const Duration(seconds: 120)),
+        ),
+        now: now,
+      );
+      expect(error!.retryAfterSeconds, inInclusiveRange(118, 120));
+    });
+  });
+
+  group('Arabic server messages are preserved', () {
+    test('message, error and validation details are read', () {
+      expect(
+        gatewayArabicServerMessage('{"message":"رسالة من النظام"}'),
+        'رسالة من النظام',
+      );
+      expect(gatewayArabicServerMessage('{"error":"سبب واضح"}'), 'سبب واضح');
+      expect(
+        gatewayArabicServerMessage(
+          '{"message":"The given data was invalid.","errors":{"username":["اسم المستخدم مطلوب."]}}',
+        ),
+        'اسم المستخدم مطلوب.',
+      );
+    });
+
+    test('English, codes and raw bodies are never shown', () {
+      expect(gatewayArabicServerMessage('{"message":"Server Error"}'), isNull);
+      expect(gatewayArabicServerMessage('Too Many Attempts.'), isNull);
+      expect(gatewayArabicServerMessage('{"code":"x"}'), isNull);
+    });
+
+    test('blocked and auth errors carry the server Arabic message', () async {
+      final blocked = GatewayClient(
+        baseUrl: 'https://example.invalid/api',
+        gatewayKey: 'test-key',
+        httpClient: MockClient(
+          (_) async => http.Response(
+            jsonEncode({
+              'code': 'connection_blocked',
+              'message': 'أوقف مدير النظام هذا الجهاز حتى إشعار آخر.',
+            }),
+            403,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          ),
+        ),
+      );
+      addTearDown(blocked.dispose);
+      await expectLater(
+        blocked.fetchPending(deviceName: 'test', sims: const []),
+        throwsA(
+          isA<GatewayBlockedException>().having(
+            (e) => gatewayErrorMessageArabic(e),
+            'message',
+            allOf(contains('حتى إشعار آخر'), contains('بدء الإرسال')),
+          ),
+        ),
+      );
+
+      final auth = GatewayClient(
+        baseUrl: 'https://example.invalid/api',
+        gatewayKey: 'test-key',
+        httpClient: MockClient(
+          (_) async => http.Response(
+            jsonEncode({
+              'code': 'invalid_credentials',
+              'message': 'كلمة المرور التي أدخلتها غير صحيحة، راجعها.',
+            }),
+            401,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          ),
+        ),
+      );
+      addTearDown(auth.dispose);
+      await expectLater(
+        auth.loginDevice(
+          username: '781000000',
+          password: 'wrong',
+          deviceName: 'test',
+          sims: const [],
+        ),
+        throwsA(
+          isA<GatewayAuthException>().having(
+            (e) => gatewayErrorMessageArabic(e),
+            'message',
+            contains('راجعها'),
+          ),
+        ),
+      );
+    });
+
+    test('server fault keeps Arabic, else says server not internet', () async {
+      GatewayClient failing(String body) => GatewayClient(
+        baseUrl: 'https://example.invalid/api',
+        gatewayKey: 'test-key',
+        httpClient: MockClient(
+          (_) async => http.Response(
+            body,
+            500,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          ),
+        ),
+      );
+      final arabic = failing('{"message":"النظام مشغول الآن، انتظر دقيقة."}');
+      addTearDown(arabic.dispose);
+      await expectLater(
+        arabic.fetchPending(deviceName: 'test', sims: const []),
+        throwsA(
+          isA<GatewayServerException>().having(
+            (e) => gatewayErrorMessageArabic(e),
+            'message',
+            contains('النظام مشغول'),
+          ),
+        ),
+      );
+      final english = failing('{"message":"Server Error"}');
+      addTearDown(english.dispose);
+      await expectLater(
+        english.fetchPending(deviceName: 'test', sims: const []),
+        throwsA(
+          isA<GatewayServerException>().having(
+            (e) => gatewayErrorMessageArabic(e),
+            'message',
+            allOf(
+              contains('مشكلة في نظام يد بيد'),
+              contains('ليست مشكلة في إنترنت'),
+            ),
+          ),
+        ),
+      );
+    });
+  });
+
+  group('only no-answer errors blame the internet', () {
+    test('timeout and socket errors are internet problems', () {
+      expect(
+        gatewayErrorMessageArabic(TimeoutException('x')),
+        contains('الإنترنت'),
+      );
+      expect(
+        gatewayErrorMessageArabic(const SocketException('failed host lookup')),
+        contains('الإنترنت'),
+      );
+      expect(isGatewayNetworkError(TimeoutException('x')), isTrue);
+    });
+
+    test('unclear answer and unexpected errors are not internet', () {
+      expect(
+        gatewayErrorMessageArabic(const FormatException('bad json')),
+        isNot(contains('تأكد من الإنترنت')),
+      );
+      expect(
+        gatewayErrorMessageArabic(StateError('boom')),
+        isNot(contains('تأكد من الإنترنت')),
+      );
+      expect(isGatewayNetworkError(const GatewayServerException(500)), isFalse);
     });
   });
 
@@ -206,14 +467,19 @@ void main() {
           time: DateTime(2026, 12, 20, 16, 18),
           title: 'أوقف مدير النظام الاتصال بهذا الجهاز',
           detail: 'لن يتصل التطبيق…',
-          isError: true);
+        isError: true,
+      );
       final b = LogEntry(
           time: DateTime(2026, 12, 20, 16, 19),
           title: a.title,
           detail: a.detail,
-          isError: true);
+        isError: true,
+      );
       final c = LogEntry(
-          time: b.time, title: 'تم منح الصلاحيات', detail: 'تم اكتشاف 1 شريحة.');
+        time: b.time,
+        title: 'تم منح الصلاحيات',
+        detail: 'تم اكتشاف 1 شريحة.',
+      );
       expect(isSameLogEntry(a, b), isTrue);
       expect(isSameLogEntry(a, c), isFalse);
     });

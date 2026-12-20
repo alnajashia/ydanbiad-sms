@@ -146,6 +146,18 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   bool _testing = false;
   bool _blockedByAdmin = false;
   bool _deletedByAdmin = false;
+
+  /// Arabic message the server sent with the admin block, if any.
+  String? _blockedServerMessage;
+
+  /// Temporary rate-limit stop (HTTP 429) outside login: too many
+  /// requests in a short time. Counted down live on screen; polling
+  /// pauses and resumes by itself when it ends. Never described as
+  /// an internet problem or an admin block.
+  int _rateLimitSeconds = 0;
+  DateTime? _rateLimitUntil;
+  Timer? _rateLimitTimer;
+  String? _rateLimitServerMessage;
   int _pollCount = 0;
 
   /// Session state: the device may not send until a correct staff
@@ -164,6 +176,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   int _loginWaitSeconds = 0;
   String? _loginWaitUsername;
   DateTime? _loginWaitUntil;
+  String? _loginWaitServerMessage;
   Timer? _loginWaitTimer;
   Timer? _approvalTimer;
   final _usernameController = TextEditingController();
@@ -190,7 +203,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   /// Single persistent gateway client for the page's lifetime; its inner
   /// HTTP client is closed in [dispose].
   late final GatewayClient _client = GatewayClient(
-      baseUrl: AppConfig.baseUrl, gatewayKey: AppConfig.gatewayKey);
+    baseUrl: AppConfig.baseUrl,
+    gatewayKey: AppConfig.gatewayKey,
+  );
 
   /// Effective SIM slot respects the backend master override:
   /// - If backend sets `lockSimSelection == true`, phone selection is disabled
@@ -214,6 +229,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     _timer?.cancel();
     _approvalTimer?.cancel();
     _loginWaitTimer?.cancel();
+    _rateLimitTimer?.cancel();
     _usernameController.dispose();
     _passwordController.dispose();
     _client.dispose();
@@ -230,11 +246,11 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     final perms = await NativeSmsBridge.hasPermissions();
     final batteryOk = await NativeSmsBridge.isIgnoringBatteryOptimizations();
     final device = await NativeSmsBridge.getDeviceName();
-    final sims =
-        perms ? await NativeSmsBridge.getSimCards() : const <SimCardInfo>[];
+    final sims = perms
+        ? await NativeSmsBridge.getSimCards()
+        : const <SimCardInfo>[];
 
-    _client.deviceToken =
-        await _secureStorage.read(key: _kDeviceToken) ?? '';
+    _client.deviceToken = await _secureStorage.read(key: _kDeviceToken) ?? '';
 
     if (!mounted) return;
     setState(() {
@@ -263,7 +279,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     }
     try {
       final registration = await _client.registerDevice(
-          deviceName: _deviceName, sims: _sims);
+        deviceName: _deviceName,
+        sims: _sims,
+      );
       await _storeToken(registration.deviceToken);
       if (!mounted) return;
       _applyRegistration(registration);
@@ -277,26 +295,40 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
       await _handleAuth(e);
       if (mounted) setState(() => _checkingSession = false);
     } on GatewayBlockedException catch (e) {
-      await _handleBlockedByAdmin(e.reason);
+      await _handleBlockedByAdmin(e.reason, serverMessage: e.serverMessage);
       if (mounted) {
         setState(() {
           _checkingSession = false;
           _approved = true; // show home with the blocked banner
         });
       }
-    } catch (_) {
-      // No connection right now: keep the stored session; starting
-      // sending re-checks approval with the server first.
+    } on GatewayRateLimitException catch (e) {
+      // Too many requests right now, not an internet problem: keep
+      // the stored session and count the wait down on the home
+      // screen; starting sending waits for it to end.
+      if (mounted) setState(() => _checkingSession = false);
+      _handleRateLimit(e);
+      if (mounted) setState(() => _approved = true);
+    } catch (e) {
+      // Could not confirm the session right now: keep the stored
+      // session; starting sending re-checks approval first. The log
+      // still says the real cause (no answer, server fault, ...).
       if (mounted) {
         setState(() {
           _checkingSession = false;
           _approved = true;
         });
       }
+      _addLog(
+        gatewayErrorTitleArabic(e),
+        gatewayErrorMessageArabic(e),
+        isError: true,
+      );
     }
   }
 
   Future<void> _handleAuth(GatewayAuthException e) async {
+    if (e.kind != GatewayAuthKind.pendingApproval) _clearRateLimit();
     _timer?.cancel();
     _timer = null;
     await NativeSmsBridge.stopForegroundService();
@@ -307,7 +339,10 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
         _approved = false;
         _pendingApproval = true;
       });
-      _addLog('بانتظار سماح مدير النظام', gatewayAuthMessage(e.kind));
+      _addLog(
+        'بانتظار سماح مدير النظام',
+        gatewayAuthMessage(e.kind, serverMessage: e.serverMessage),
+      );
       _startApprovalPolling();
     } else {
       // A rejected connection key is not a logout and not a block:
@@ -321,16 +356,14 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
         _running = false;
         _approved = false;
         _pendingApproval = false;
-        _loginError = gatewayAuthMessage(e.kind);
+        _loginError = gatewayAuthMessage(
+          e.kind,
+          serverMessage: e.serverMessage,
+        );
       });
       _addLog(
-        switch (e.kind) {
-          GatewayAuthKind.gatewayKeyRejected => 'تعذر التحقق من اتصال التطبيق',
-          GatewayAuthKind.deviceMismatch => 'هذا الحساب مرتبط بهاتف آخر',
-          GatewayAuthKind.invalidCredentials => 'بيانات دخول الجهاز غير صحيحة',
-          _ => 'يلزم تسجيل دخول الجهاز',
-        },
-        gatewayAuthMessage(e.kind),
+        gatewayErrorTitleArabic(e),
+        gatewayAuthMessage(e.kind, serverMessage: e.serverMessage),
         isError: true,
       );
     }
@@ -339,13 +372,18 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   void _startApprovalPolling() {
     _approvalTimer?.cancel();
     _approvalTimer = Timer.periodic(
-        const Duration(seconds: 15), (_) => _checkApproval());
+      const Duration(seconds: 15),
+      (_) => _checkApproval(),
+    );
   }
 
   Future<void> _checkApproval() async {
+    if (_rateLimitSeconds > 0) return; // wait out the rate limit
     try {
       final registration = await _client.registerDevice(
-          deviceName: _deviceName, sims: _sims);
+        deviceName: _deviceName,
+        sims: _sims,
+      );
       await _storeToken(registration.deviceToken);
       if (!mounted) return;
       _applyRegistration(registration);
@@ -355,25 +393,38 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
           _approved = true;
           _pendingApproval = false;
         });
-        _addLog('تمت الموافقة على هذا الجهاز',
-            'يمكنك الآن الضغط على «بدء الإرسال».');
+        _addLog(
+          'تمت الموافقة على هذا الجهاز',
+          'يمكنك الآن الضغط على «بدء الإرسال».',
+        );
       }
+    } on GatewayRateLimitException catch (e) {
+      // Pause approval checks until the wait ends; the countdown
+      // on screen says how long, then checking resumes by itself.
+      _handleRateLimit(e);
     } on GatewayAuthException catch (e) {
-      if (e.kind == GatewayAuthKind.loginRequired) {
+      if (e.kind == GatewayAuthKind.pendingApproval) {
+        // Still waiting; the next check runs on its own.
+      } else {
         _approvalTimer?.cancel();
         await _handleAuth(e);
       }
     } on GatewayBlockedException catch (e) {
       _approvalTimer?.cancel();
-      await _handleBlockedByAdmin(e.reason);
+      await _handleBlockedByAdmin(e.reason, serverMessage: e.serverMessage);
       if (mounted) setState(() => _approved = true);
-    } catch (_) {
-      // Still waiting; the next check runs on its own.
+    } catch (e) {
+      // Still waiting; the next check runs on its own. The log says
+      // the real cause once (identical entries only refresh time).
+      _addLog(
+        gatewayErrorTitleArabic(e),
+        gatewayErrorMessageArabic(e),
+        isError: true,
+      );
     }
   }
 
-  static String _normaliseUsername(String value) =>
-      value.trim().toLowerCase();
+  static String _normaliseUsername(String value) => value.trim().toLowerCase();
 
   /// True while the account currently typed is the stopped one and
   /// its wait has not ended yet.
@@ -385,8 +436,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   /// Starts (or restarts) the live per-second countdown for the
   /// stopped [username]. When it reaches zero the wait clears and
   /// the login button enables itself again.
-  void _startLoginWait(String username, int seconds) {
+  void _startLoginWait(String username, int seconds, {String? serverMessage}) {
     _loginWaitTimer?.cancel();
+    _loginWaitServerMessage = serverMessage;
     _loginWaitUsername = _normaliseUsername(username);
     _loginWaitUntil = DateTime.now().add(Duration(seconds: seconds));
     setState(() {
@@ -396,8 +448,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     _loginWaitTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       final until = _loginWaitUntil;
-      final remaining =
-          until == null ? 0 : loginWaitRemainingSeconds(until, DateTime.now());
+      final remaining = until == null
+          ? 0
+          : loginWaitRemainingSeconds(until, DateTime.now());
       if (remaining <= 0) {
         _loginWaitTimer?.cancel();
         _loginWaitTimer = null;
@@ -405,9 +458,59 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
           _loginWaitSeconds = 0;
           _loginWaitUsername = null;
           _loginWaitUntil = null;
+          _loginWaitServerMessage = null;
         });
       } else if (remaining != _loginWaitSeconds) {
         setState(() => _loginWaitSeconds = remaining);
+      }
+    });
+  }
+
+  void _clearRateLimit() {
+    _rateLimitTimer?.cancel();
+    _rateLimitTimer = null;
+    _rateLimitSeconds = 0;
+    _rateLimitUntil = null;
+    _rateLimitServerMessage = null;
+  }
+
+  /// Starts (or restarts) the live rate-limit countdown. Polling
+  /// and approval checks pause while it runs and resume by
+  /// themselves when it ends, so the user never has to guess when
+  /// to retry and the phone never hammers the system meanwhile.
+  void _handleRateLimit(GatewayRateLimitException e) {
+    _rateLimitTimer?.cancel();
+    _rateLimitUntil = DateTime.now().add(
+      Duration(seconds: e.retryAfterSeconds),
+    );
+    if (mounted) {
+      setState(() {
+        _rateLimitSeconds = e.retryAfterSeconds;
+        _rateLimitServerMessage = e.serverMessage;
+      });
+    }
+    _addLog(
+      'كثرة الطلبات — إيقاف مؤقت',
+      '${rateLimitWaitMessageArabic(e.retryAfterSeconds, serverMessage: e.serverMessage)} '
+          '${(_running || _pendingApproval) ? 'سيحاول الهاتف من جديد وحده بعد انتهاء الانتظار.' : 'اضغط «بدء الإرسال» بعد انتهاء الانتظار.'}',
+      isError: true,
+    );
+    _rateLimitTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      final until = _rateLimitUntil;
+      final remaining = until == null
+          ? 0
+          : loginWaitRemainingSeconds(until, DateTime.now());
+      if (remaining <= 0) {
+        setState(_clearRateLimit);
+        if (_running) {
+          _pollOnce();
+          _scheduleNextPoll();
+        } else if (_pendingApproval) {
+          _checkApproval();
+        }
+      } else if (remaining != _rateLimitSeconds) {
+        setState(() => _rateLimitSeconds = remaining);
       }
     });
   }
@@ -441,20 +544,32 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
       if (_pendingApproval) _startApprovalPolling();
     } on GatewayTooManyAttemptsException catch (e) {
       _passwordController.clear();
-      if (mounted) _startLoginWait(username, e.retryAfterSeconds);
+      if (mounted) {
+        _startLoginWait(
+          username,
+          e.retryAfterSeconds,
+          serverMessage: e.serverMessage,
+        );
+      }
     } on GatewayAuthException catch (e) {
       _passwordController.clear();
       if (mounted) {
-        setState(() => _loginError = gatewayAuthMessage(e.kind));
+        setState(
+          () => _loginError = gatewayAuthMessage(
+            e.kind,
+            serverMessage: e.serverMessage,
+          ),
+        );
       }
     } on GatewayBlockedException catch (e) {
       _passwordController.clear();
-      await _handleBlockedByAdmin(e.reason);
+      await _handleBlockedByAdmin(e.reason, serverMessage: e.serverMessage);
       if (mounted) setState(() => _approved = true);
-    } catch (_) {
+    } catch (e) {
+      // Only a request that got no answer is an internet problem;
+      // a server fault or unclear answer says so plainly.
       if (mounted) {
-        setState(() =>
-            _loginError = 'تعذر الاتصال بنظام يد بيد. تأكد من الإنترنت ثم حاول من جديد.');
+        setState(() => _loginError = gatewayErrorMessageArabic(e));
       }
     } finally {
       if (mounted) setState(() => _loggingIn = false);
@@ -470,6 +585,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     _loginWaitSeconds = 0;
     _loginWaitUsername = null;
     _loginWaitUntil = null;
+    _loginWaitServerMessage = null;
+    _clearRateLimit();
+    _blockedServerMessage = null;
     await NativeSmsBridge.stopForegroundService();
     await _secureStorage.delete(key: _kDeviceToken);
     _client.deviceToken = '';
@@ -489,7 +607,11 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   void _addLog(String title, String detail, {bool isError = false}) {
     if (!mounted) return;
     final entry = LogEntry(
-        time: DateTime.now(), title: title, detail: detail, isError: isError);
+      time: DateTime.now(),
+      title: title,
+      detail: detail,
+      isError: isError,
+    );
     setState(() {
       if (_logs.isNotEmpty && isSameLogEntry(_logs.first, entry)) {
         _logs[0] = entry; // same state again: refresh its time only
@@ -502,8 +624,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
 
   Future<void> _requestPermissions() async {
     final ok = await NativeSmsBridge.requestPermissions();
-    final sims =
-        ok ? await NativeSmsBridge.getSimCards() : const <SimCardInfo>[];
+    final sims = ok
+        ? await NativeSmsBridge.getSimCards()
+        : const <SimCardInfo>[];
     if (!mounted) return;
     setState(() {
       _hasPerms = ok;
@@ -523,8 +646,10 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   /// returns so the user can try again after the admin unblocks the
   /// device (a deleted device registers again as a new device).
   Future<void> _handleBlockedByAdmin(
-      [GatewayBlockReason reason =
-          GatewayBlockReason.connectionBlocked]) async {
+    GatewayBlockReason reason, {
+    String? serverMessage,
+  }) async {
+    _clearRateLimit();
     _timer?.cancel();
     _timer = null;
     await NativeSmsBridge.stopForegroundService();
@@ -534,21 +659,25 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
       _running = false;
       _blockedByAdmin = true;
       _deletedByAdmin = deleted;
+      _blockedServerMessage = serverMessage;
     });
     _addLog(
         deleted
             ? 'حذف مدير النظام هذا الجهاز من النظام'
             : 'أوقف مدير النظام الاتصال بهذا الجهاز',
-        'لن يتصل التطبيق بالنظام ولن يرسل أي رسالة حتى يسمح مدير النظام من جديد، ثم اضغط «بدء الإرسال».',
-        isError: true);
+      gatewayBlockedMessageArabic(reason, serverMessage: serverMessage),
+      isError: true,
+    );
   }
 
   void _applyRegistration(DeviceRegistration registration) {
+    _clearRateLimit();
     if (!mounted) return;
     setState(() {
       _remoteConfig = registration.config;
       _blockedByAdmin = false;
       _deletedByAdmin = false;
+      _blockedServerMessage = null;
       if (registration.deviceName != null) {
         _displayName = registration.deviceName;
       }
@@ -560,8 +689,10 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     setState(() => _testing = true);
     try {
       final client = _client;
-      final registration =
-          await client.registerDevice(deviceName: _deviceName, sims: _sims);
+      final registration = await client.registerDevice(
+        deviceName: _deviceName,
+        sims: _sims,
+      );
       if (!mounted) return;
       _applyRegistration(registration);
       final cfg = registration.config;
@@ -571,13 +702,18 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
             ? 'الشريحة محددة من لوحة التحكم: الشريحة ${cfg.preferredSimSlot ?? 1}'
             : 'يمكنك اختيار الشريحة من هذا الهاتف',
       );
+    } on GatewayRateLimitException catch (e) {
+      _handleRateLimit(e);
     } on GatewayBlockedException catch (e) {
-      await _handleBlockedByAdmin(e.reason);
+      await _handleBlockedByAdmin(e.reason, serverMessage: e.serverMessage);
     } on GatewayAuthException catch (e) {
       await _handleAuth(e);
     } catch (e) {
-      _addLog('تعذر الاتصال بنظام يد بيد', 'تأكد من الإنترنت ثم حاول من جديد.',
-          isError: true);
+      _addLog(
+        gatewayErrorTitleArabic(e),
+        gatewayErrorMessageArabic(e),
+        isError: true,
+      );
     } finally {
       if (mounted) setState(() => _testing = false);
     }
@@ -594,6 +730,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
       return;
     }
 
+    if (_rateLimitSeconds > 0) return; // countdown on screen says when
     if (!_hasPerms) {
       await _requestPermissions();
       if (!_hasPerms) return;
@@ -602,24 +739,33 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     await _saveSettings();
     try {
       final registration = await _client.registerDevice(
-          deviceName: _deviceName, sims: _sims);
+        deviceName: _deviceName,
+        sims: _sims,
+      );
       if (!mounted) return;
       await _storeToken(registration.deviceToken);
       _applyRegistration(registration);
       if (!registration.isApproved) {
         await _handleAuth(
-            const GatewayAuthException(GatewayAuthKind.pendingApproval));
+          const GatewayAuthException(GatewayAuthKind.pendingApproval),
+        );
         return;
       }
+    } on GatewayRateLimitException catch (e) {
+      _handleRateLimit(e);
+      return;
     } on GatewayBlockedException catch (e) {
-      await _handleBlockedByAdmin(e.reason);
+      await _handleBlockedByAdmin(e.reason, serverMessage: e.serverMessage);
       return;
     } on GatewayAuthException catch (e) {
       await _handleAuth(e);
       return;
     } catch (e) {
-      _addLog('تعذر الاتصال بنظام يد بيد', 'تأكد من الإنترنت ثم حاول من جديد.',
-          isError: true);
+      _addLog(
+        gatewayErrorTitleArabic(e),
+        gatewayErrorMessageArabic(e),
+        isError: true,
+      );
       return;
     }
     await NativeSmsBridge.startForegroundService();
@@ -628,7 +774,8 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
         'بدأ الإرسال',
         _remoteConfig.enabled
             ? 'سيُرسل الهاتف الرسائل الجديدة تلقائياً.'
-            : 'الإرسال موقوف من مدير النظام لهذا الجهاز، وسيبدأ وحده عند السماح به.');
+          : 'الإرسال موقوف من مدير النظام لهذا الجهاز، وسيبدأ وحده عند السماح به.',
+    );
 
     await _pollOnce();
     _scheduleNextPoll();
@@ -637,20 +784,26 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   void _scheduleNextPoll() {
     _timer?.cancel();
     if (!_running) return;
-    _timer =
-        Timer(Duration(seconds: _remoteConfig.pollIntervalSeconds), () async {
+    // Never poll inside a rate-limit wait: the countdown timer
+    // resumes polling itself the second the wait ends.
+    final delay = _rateLimitSeconds > 0
+        ? _rateLimitSeconds + 1
+        : _remoteConfig.pollIntervalSeconds;
+    _timer = Timer(Duration(seconds: delay), () async {
       await _pollOnce();
       _scheduleNextPoll();
     });
   }
 
   Future<void> _pollOnce() async {
-    if (!_running || _pollingNow) return;
+    if (!_running || _pollingNow || _rateLimitSeconds > 0) return;
     _pollingNow = true;
     try {
       final client = _client;
-      final result =
-          await client.fetchPending(deviceName: _deviceName, sims: _sims);
+      final result = await client.fetchPending(
+        deviceName: _deviceName,
+        sims: _sims,
+      );
 
       if (mounted) {
         setState(() {
@@ -658,6 +811,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
           _lastPollAt = DateTime.now();
           _blockedByAdmin = false;
           _deletedByAdmin = false;
+          _blockedServerMessage = null;
           if (result.deviceName != null && result.deviceName!.isNotEmpty) {
             _displayName = result.deviceName;
           }
@@ -670,7 +824,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
       _pollCount++;
       if (_pollCount % 20 == 0) {
         final registration = await client.registerDevice(
-            deviceName: _deviceName, sims: _sims);
+          deviceName: _deviceName,
+          sims: _sims,
+        );
         _applyRegistration(registration);
       }
 
@@ -683,30 +839,24 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
         final msg = result.messages[i];
         final targetSlot = _effectiveSimSlot;
 
+        // Sending from the SIM and confirming to the system are
+        // different steps with different failures: a throttled or
+        // refused confirmation must never mark a sent message as
+        // failed, and must never trigger a second report.
+        int? usedSlot;
         try {
-          final usedSlot = await NativeSmsBridge.sendSms(
+          usedSlot = await NativeSmsBridge.sendSms(
             phone: msg.recipientPhone,
             body: msg.body,
             simSlot: targetSlot,
           );
-          await client.reportResult(
-            messageId: msg.id,
-            sent: true,
-            deviceName: _deviceName,
-            simSlot: usedSlot,
-          );
-          if (mounted) setState(() => _sentCount++);
-          _addLog(
-            'تم إرسال رسالة إلى ${maskPhoneForLog(msg.recipientPhone)}',
-            'من الشريحة ${usedSlot ?? 1} — ${_purposeLabel(msg.purpose)}',
-          );
-        } on GatewayBlockedException {
-          rethrow;
         } catch (e) {
           if (mounted) setState(() => _failedCount++);
-          _addLog('تعذر إرسال رسالة إلى ${maskPhoneForLog(msg.recipientPhone)}',
-              'تأكد من الشريحة والرصيد ثم حاول من جديد.',
-              isError: true);
+          _addLog(
+            'تعذر إرسال رسالة إلى ${maskPhoneForLog(msg.recipientPhone)}',
+            'تأكد من الشريحة والرصيد ثم حاول من جديد.',
+            isError: true,
+          );
           try {
             await client.reportResult(
               messageId: msg.id,
@@ -717,21 +867,66 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
             );
           } on GatewayBlockedException {
             rethrow;
-          } catch (_) {}
+          } on GatewayRateLimitException {
+            rethrow;
+          } on GatewayAuthException {
+            rethrow;
+          } catch (reportError) {
+            _addLog(
+              'تعذر تأكيد نتيجة رسالة للنظام',
+              gatewayErrorMessageArabic(reportError),
+              isError: true,
+            );
+          }
+          continue;
+        }
+        if (mounted) setState(() => _sentCount++);
+        try {
+          await client.reportResult(
+            messageId: msg.id,
+            sent: true,
+            deviceName: _deviceName,
+            simSlot: usedSlot,
+          );
+          _addLog(
+            'تم إرسال رسالة إلى ${maskPhoneForLog(msg.recipientPhone)}',
+            'من الشريحة ${usedSlot ?? 1} — ${_purposeLabel(msg.purpose)}',
+          );
+        } on GatewayBlockedException {
+          rethrow;
+        } on GatewayRateLimitException {
+          rethrow;
+        } on GatewayAuthException {
+          rethrow;
+        } catch (e) {
+          _addLog(
+            'أُرسلت رسالة إلى ${maskPhoneForLog(msg.recipientPhone)} لكن تعذر تأكيدها للنظام',
+            '${gatewayErrorMessageArabic(e)} إذا وصلت الرسالة مرة أخرى راجع مدير النظام.',
+            isError: true,
+            );
         }
 
         if (i < result.messages.length - 1) {
           await Future.delayed(
-              Duration(milliseconds: _remoteConfig.sendDelayMs));
+            Duration(milliseconds: _remoteConfig.sendDelayMs),
+          );
         }
       }
+    } on GatewayRateLimitException catch (e) {
+      // Pause polling for the whole wait; the countdown resumes it.
+      _timer?.cancel();
+      _timer = null;
+      _handleRateLimit(e);
     } on GatewayBlockedException catch (e) {
-      await _handleBlockedByAdmin(e.reason);
+      await _handleBlockedByAdmin(e.reason, serverMessage: e.serverMessage);
     } on GatewayAuthException catch (e) {
       await _handleAuth(e);
     } catch (e) {
-      _addLog('تعذر الاتصال مؤقتاً', 'سيحاول الهاتف من جديد تلقائياً.',
-          isError: true);
+      _addLog(
+        gatewayErrorTitleArabic(e),
+        '${gatewayErrorMessageArabic(e)} سيحاول الهاتف من جديد تلقائياً.',
+        isError: true,
+      );
     } finally {
       _pollingNow = false;
     }
@@ -754,32 +949,35 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     return 'الشريحة $slot — $carrier';
   }
 
-
   Widget _buildLoginScreen(BuildContext context) {
     const orange = Color(0xFFF05A1A);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final ink = isDark ? const Color(0xFFF3F4F6) : const Color(0xFF1F2430);
     final muted = isDark ? const Color(0xFFB6BCC7) : const Color(0xFF6B7280);
     final cardColor = isDark ? const Color(0xFF1E2128) : Colors.white;
-    final borderColor =
-        isDark ? const Color(0xFF333945) : const Color(0xFFF1E4DA);
-    final filled = _usernameController.text.trim().isNotEmpty &&
+    final borderColor = isDark
+        ? const Color(0xFF333945)
+        : const Color(0xFFF1E4DA);
+    final filled =
+        _usernameController.text.trim().isNotEmpty &&
         _passwordController.text.isNotEmpty;
     // Login stopped for this account: button stays grey and counts
     // down each second until it enables itself again.
     final loginStopped = _loginStoppedForCurrentAccount;
 
-    InputDecoration fieldDecoration(String label, IconData icon,
-            {Widget? suffix}) =>
-        InputDecoration(
+    InputDecoration fieldDecoration(
+      String label,
+      IconData icon, {
+      Widget? suffix,
+    }) => InputDecoration(
           labelText: label,
           prefixIcon: Icon(icon, color: orange),
           suffixIcon: suffix,
-          border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(14)),
+      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14)),
           focusedBorder: OutlineInputBorder(
               borderRadius: BorderRadius.circular(14),
-              borderSide: const BorderSide(color: orange, width: 1.6)),
+        borderSide: const BorderSide(color: orange, width: 1.6),
+      ),
         );
 
     return Scaffold(
@@ -793,20 +991,32 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                 width: 72,
                 height: 72,
                 decoration: BoxDecoration(
-                    color: orange, borderRadius: BorderRadius.circular(20)),
-                child: const Icon(Icons.sms_rounded,
-                    color: Colors.white, size: 38),
+                  color: orange,
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: const Icon(
+                  Icons.sms_rounded,
+                  color: Colors.white,
+                  size: 38,
+                ),
               ),
             ),
             const SizedBox(height: 16),
-            Text('يدبيد مرسل الرسائل',
+            Text(
+              'يدبيد مرسل الرسائل',
                 textAlign: TextAlign.center,
                 style: TextStyle(
-                    fontSize: 24, fontWeight: FontWeight.w900, color: ink)),
+                fontSize: 24,
+                fontWeight: FontWeight.w900,
+                color: ink,
+              ),
+            ),
             const SizedBox(height: 6),
-            Text('سجّل الدخول بالحساب الذي أعطاك إياه مدير النظام لربط هذا الهاتف.',
+            Text(
+              'سجّل الدخول بالحساب الذي أعطاك إياه مدير النظام لربط هذا الهاتف.',
                 textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 13.5, color: muted, height: 1.6)),
+              style: TextStyle(fontSize: 13.5, color: muted, height: 1.6),
+            ),
             const SizedBox(height: 24),
             Container(
               padding: const EdgeInsets.all(18),
@@ -824,7 +1034,8 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                       textInputAction: TextInputAction.next,
                       decoration: fieldDecoration(
                           'اسم المستخدم',
-                          Icons.person_outline_rounded),
+                      Icons.person_outline_rounded,
+                    ),
                     ),
                     const SizedBox(height: 14),
                     TextField(
@@ -843,27 +1054,37 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                               _showPassword
                                   ? Icons.visibility_off_outlined
                                   : Icons.visibility_outlined,
-                              color: muted),
+                          color: muted,
+                        ),
                         ),
                       ),
                     ),
                     if (loginStopped) ...[
                       const SizedBox(height: 12),
-                      Text(loginWaitMessageArabic(_loginWaitSeconds),
+                    Text(
+                      loginWaitMessageArabic(
+                        _loginWaitSeconds,
+                        serverMessage: _loginWaitServerMessage,
+                      ),
                           textAlign: TextAlign.center,
                           style: const TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.w700,
                               height: 1.6,
-                              color: Color(0xFFDC2626))),
+                        color: Color(0xFFDC2626),
+                      ),
+                    ),
                     ] else if (_loginError != null) ...[
                       const SizedBox(height: 12),
-                      Text(_loginError!,
+                    Text(
+                      _loginError!,
                           textAlign: TextAlign.center,
                           style: const TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.w700,
-                              color: Color(0xFFDC2626))),
+                        color: Color(0xFFDC2626),
+                      ),
+                    ),
                     ],
                     const SizedBox(height: 18),
                     FilledButton(
@@ -879,22 +1100,30 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                         disabledForegroundColor: muted,
                         padding: const EdgeInsets.symmetric(vertical: 16),
                         shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(14)),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
                         textStyle: const TextStyle(
-                            fontSize: 15.5, fontWeight: FontWeight.w800),
+                        fontSize: 15.5,
+                        fontWeight: FontWeight.w800,
+                      ),
                       ),
                       child: _loggingIn
                           ? const SizedBox(
                               width: 20,
                               height: 20,
                               child: CircularProgressIndicator(
-                                  strokeWidth: 2, color: Colors.white))
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
                           : loginStopped
                               ? Text(
-                                  'المحاولة بعد ${formatCountdownClock(_loginWaitSeconds)}')
+                            'المحاولة بعد ${formatCountdownClock(_loginWaitSeconds)}',
+                          )
                               : const Text('تسجيل الدخول'),
                     ),
-                  ]),
+                ],
+              ),
             ),
           ],
         ),
@@ -912,44 +1141,76 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
       body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 40, 16, 28),
-          child: Column(children: [
+          child: Column(
+            children: [
             const AppLottie(
               asset: AppLottieAssets.phoneVerification,
               size: 150,
             ),
             const SizedBox(height: 10),
-            Text('بانتظار سماح مدير النظام',
+              Text(
+                'بانتظار سماح مدير النظام',
                 textAlign: TextAlign.center,
                 style: TextStyle(
-                    fontSize: 22, fontWeight: FontWeight.w900, color: ink)),
+                  fontSize: 22,
+                  fontWeight: FontWeight.w900,
+                  color: ink,
+                ),
+              ),
             const SizedBox(height: 10),
             Text(
                 'تم تسجيل الدخول بنجاح. لن يرسل هذا الهاتف أي رسالة حتى يوافق مدير النظام على هذا الجهاز، وسيعمل وحده بعد الموافقة.',
                 textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 14, color: muted, height: 1.7)),
+                style: TextStyle(fontSize: 14, color: muted, height: 1.7),
+              ),
+              if (_rateLimitSeconds > 0) ...[
+                const SizedBox(height: 16),
+                Text(
+                  'كثرة الطلبات — إيقاف مؤقت\n${rateLimitWaitMessageArabic(_rateLimitSeconds, serverMessage: _rateLimitServerMessage)}',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 13.5,
+                    height: 1.6,
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xFFDC2626),
+                  ),
+                ),
+              ],
             const SizedBox(height: 24),
             FilledButton.icon(
-              onPressed: _checkApproval,
+                onPressed: _rateLimitSeconds > 0 ? null : _checkApproval,
               style: FilledButton.styleFrom(
                 backgroundColor: orange,
                 foregroundColor: Colors.white,
-                padding:
-                    const EdgeInsets.symmetric(vertical: 15, horizontal: 28),
+                  padding: const EdgeInsets.symmetric(
+                    vertical: 15,
+                    horizontal: 28,
+                  ),
                 shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14)),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
                 textStyle: const TextStyle(
-                    fontSize: 15.5, fontWeight: FontWeight.w800),
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w800,
+                  ),
               ),
               icon: const Icon(Icons.refresh_rounded),
-              label: const Text('التحقق من جديد'),
+                label: Text(
+                  _rateLimitSeconds > 0
+                      ? 'التحقق بعد ${formatCountdownClock(_rateLimitSeconds)}'
+                      : 'التحقق من جديد',
+                ),
             ),
             const SizedBox(height: 12),
             TextButton(
               onPressed: _logout,
-              child: Text('تسجيل الخروج',
-                  style: TextStyle(color: muted, fontWeight: FontWeight.w700)),
+                child: Text(
+                  'تسجيل الخروج',
+                  style: TextStyle(color: muted, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
             ),
-          ]),
         ),
       ),
     );
@@ -958,8 +1219,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   @override
   Widget build(BuildContext context) {
     if (_checkingSession) {
-      return const Scaffold(
-          body: Center(child: CircularProgressIndicator()));
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
     if (!_approved) {
       return _pendingApproval
@@ -973,14 +1233,18 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     final ink = isDark ? const Color(0xFFF3F4F6) : const Color(0xFF1F2430);
     final muted = isDark ? const Color(0xFFB6BCC7) : const Color(0xFF6B7280);
     final cardColor = isDark ? const Color(0xFF1E2128) : Colors.white;
-    final borderColor =
-        isDark ? const Color(0xFF333945) : const Color(0xFFF1E4DA);
-    final softOrange =
-        isDark ? const Color(0xFF3A2417) : const Color(0xFFFFEDE3);
-    final plainSurface =
-        isDark ? const Color(0xFF262B34) : const Color(0xFFFAFAFA);
-    final outlineColor =
-        isDark ? const Color(0xFF3A4150) : const Color(0xFFE5E7EB);
+    final borderColor = isDark
+        ? const Color(0xFF333945)
+        : const Color(0xFFF1E4DA);
+    final softOrange = isDark
+        ? const Color(0xFF3A2417)
+        : const Color(0xFFFFEDE3);
+    final plainSurface = isDark
+        ? const Color(0xFF262B34)
+        : const Color(0xFFFAFAFA);
+    final outlineColor = isDark
+        ? const Color(0xFF3A4150)
+        : const Color(0xFFE5E7EB);
 
     Widget card({required Widget child}) => Container(
           padding: const EdgeInsets.all(18),
@@ -991,19 +1255,28 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
           ),
           child: child,
         );
-    Widget sectionTitle(IconData icon, String text) => Row(children: [
+    Widget sectionTitle(IconData icon, String text) => Row(
+      children: [
           Container(
             width: 38,
             height: 38,
             decoration: BoxDecoration(
-                color: softOrange, borderRadius: BorderRadius.circular(12)),
+            color: softOrange,
+            borderRadius: BorderRadius.circular(12),
+          ),
             child: Icon(icon, color: orange, size: 20),
           ),
           const SizedBox(width: 10),
-          Text(text,
+        Text(
+          text,
               style: TextStyle(
-                  fontSize: 16, fontWeight: FontWeight.w800, color: ink)),
-        ]);
+            fontSize: 16,
+            fontWeight: FontWeight.w800,
+            color: ink,
+          ),
+        ),
+      ],
+    );
 
     return Scaffold(
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
@@ -1011,28 +1284,41 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
         child: ListView(
           padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
           children: [
-            Row(children: [
+            Row(
+              children: [
               Container(
                 width: 52,
                 height: 52,
                 decoration: BoxDecoration(
-                    color: orange, borderRadius: BorderRadius.circular(16)),
-                child: const Icon(Icons.sms_rounded,
-                    color: Colors.white, size: 28),
+                    color: orange,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: const Icon(
+                    Icons.sms_rounded,
+                    color: Colors.white,
+                    size: 28,
+                  ),
               ),
               const SizedBox(width: 12),
               Expanded(
                   child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                    Text('يدبيد مرسل الرسائل',
+                      Text(
+                        'يدبيد مرسل الرسائل',
                         style: TextStyle(
                             fontSize: 22,
                             fontWeight: FontWeight.w900,
-                            color: ink)),
-                    Text(_displayName ?? _deviceName,
-                        style: TextStyle(fontSize: 13, color: muted)),
-                  ])),
+                          color: ink,
+                        ),
+                      ),
+                      Text(
+                        _displayName ?? _deviceName,
+                        style: TextStyle(fontSize: 13, color: muted),
+                      ),
+                    ],
+                  ),
+                ),
               IconButton(
                 onPressed: _logout,
                 tooltip: 'تسجيل الخروج',
@@ -1045,38 +1331,44 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                   ThemeMode.light => 'المظهر: فاتح',
                   ThemeMode.dark => 'المظهر: ليلي',
                 },
-                icon: Icon(
-                  switch (widget.themeMode) {
+                  icon: Icon(switch (widget.themeMode) {
                     ThemeMode.system => Icons.brightness_auto_rounded,
                     ThemeMode.light => Icons.light_mode_rounded,
                     ThemeMode.dark => Icons.dark_mode_rounded,
-                  },
-                  color: orange,
+                  }, color: orange),
                 ),
+              ],
               ),
-            ]),
             const SizedBox(height: 18),
             card(
                 child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                  Row(children: [
+                  Row(
+                    children: [
                     Expanded(
                         child: _StatTile(
                             label: 'رسالة أُرسلت',
                             value: '$_sentCount',
-                            color: const Color(0xFF0D9488))),
+                          color: const Color(0xFF0D9488),
+                        ),
+                      ),
                     Expanded(
                         child: _StatTile(
                             label: 'لم تُرسل',
                             value: '$_failedCount',
-                            color: const Color(0xFFDC2626))),
+                          color: const Color(0xFFDC2626),
+                        ),
+                      ),
                     Expanded(
                         child: _StatTile(
                             label: 'الشريحة الحالية',
                             value: '${activeSlot ?? '-'}',
-                            color: orange)),
-                  ]),
+                          color: orange,
+                        ),
+                      ),
+                    ],
+                  ),
                   if (_blockedByAdmin) ...[
                     const SizedBox(height: 14),
                     Container(
@@ -1088,9 +1380,12 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                         borderRadius: BorderRadius.circular(14),
                       ),
                       child: Text(
+                        gatewayBlockedMessageArabic(
                         _deletedByAdmin
-                            ? 'حذف مدير النظام هذا الجهاز من النظام. لن يتصل ولن يرسل أي رسالة. إذا سمح مدير النظام من جديد اضغط «بدء الإرسال».'
-                            : 'أوقف مدير النظام الاتصال بهذا الجهاز. لن يتصل ولن يرسل أي رسالة حتى يسمح مدير النظام من جديد، ثم اضغط «بدء الإرسال».',
+                              ? GatewayBlockReason.deviceDeleted
+                              : GatewayBlockReason.connectionBlocked,
+                          serverMessage: _blockedServerMessage,
+                        ),
                         textAlign: TextAlign.center,
                         style: TextStyle(
                             fontSize: 13,
@@ -1098,7 +1393,28 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                             fontWeight: FontWeight.w700,
                             color: isDark
                                 ? const Color(0xFFFCA5A5)
-                                : const Color(0xFF991B1B)),
+                              : const Color(0xFF991B1B),
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (_rateLimitSeconds > 0) ...[
+                    const SizedBox(height: 14),
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: softOrange,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Text(
+                        'كثرة الطلبات — إيقاف مؤقت\n${rateLimitWaitMessageArabic(_rateLimitSeconds, serverMessage: _rateLimitServerMessage)}${_running ? ' سيحاول الهاتف وحده بعد انتهاء الانتظار.' : ''}',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 13,
+                          height: 1.6,
+                          fontWeight: FontWeight.w700,
+                          color: ink,
+                        ),
                       ),
                     ),
                   ],
@@ -1117,7 +1433,8 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                             fontSize: 13,
                             height: 1.6,
                             fontWeight: FontWeight.w700,
-                            color: ink),
+                          color: ink,
+                        ),
                       ),
                     ),
                   ],
@@ -1138,23 +1455,32 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                         style: TextStyle(
                             fontSize: 14,
                             fontWeight: FontWeight.w800,
-                            color: ink)),
+                        color: ink,
+                      ),
+                    ),
                   ],
                   if (!_running) ...[
                     const SizedBox(height: 18),
                     FilledButton.icon(
-                      onPressed: _toggleGateway,
+                      onPressed: _rateLimitSeconds > 0 ? null : _toggleGateway,
                       style: FilledButton.styleFrom(
                         backgroundColor: orange,
                         foregroundColor: Colors.white,
                         padding: const EdgeInsets.symmetric(vertical: 16),
                         shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(14)),
+                          borderRadius: BorderRadius.circular(14),
+                        ),
                         textStyle: const TextStyle(
-                            fontSize: 15.5, fontWeight: FontWeight.w800),
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w800,
+                        ),
                       ),
                       icon: const Icon(Icons.play_arrow_rounded),
-                      label: const Text('بدء الإرسال'),
+                      label: Text(
+                        _rateLimitSeconds > 0
+                            ? 'بدء الإرسال بعد ${formatCountdownClock(_rateLimitSeconds)}'
+                            : 'بدء الإرسال',
+                      ),
                     ),
                   ],
                   if (_lastPollAt != null) ...[
@@ -1162,11 +1488,13 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                     Text(
                         'آخر اتصال بالنظام ${_lastPollAt!.hour.toString().padLeft(2, '0')}:${_lastPollAt!.minute.toString().padLeft(2, '0')}',
                         textAlign: TextAlign.center,
-                        style: TextStyle(fontSize: 12.5, color: muted)),
+                      style: TextStyle(fontSize: 12.5, color: muted),
+                    ),
                   ],
                   if (!_hasPerms || !_batteryOk) ...[
                     const SizedBox(height: 14),
-                    Row(children: [
+                    Row(
+                      children: [
                       if (!_hasPerms)
                         Expanded(
                             child: OutlinedButton.icon(
@@ -1174,43 +1502,63 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                           style: OutlinedButton.styleFrom(
                               foregroundColor: ink,
                               side: BorderSide(color: outlineColor),
-                              padding: const EdgeInsets.symmetric(vertical: 12),
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 12,
+                                ),
                               shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(12))),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                              ),
                           icon: Icon(
                               _hasPerms
                                   ? Icons.verified_user_outlined
                                   : Icons.security_outlined,
                               size: 18,
-                              color: orange),
+                                color: orange,
+                              ),
                           label: Text(
-                              _hasPerms ? 'الصلاحيات جاهزة' : 'منح الصلاحيات'),
-                        )),
-                      if (!_hasPerms && !_batteryOk) const SizedBox(width: 10),
+                                _hasPerms ? 'الصلاحيات جاهزة' : 'منح الصلاحيات',
+                              ),
+                            ),
+                          ),
+                        if (!_hasPerms && !_batteryOk)
+                          const SizedBox(width: 10),
                       if (!_batteryOk)
                         Expanded(
                             child: OutlinedButton.icon(
                           onPressed: () async {
-                            await NativeSmsBridge
-                                .requestIgnoreBatteryOptimizations();
-                            await Future.delayed(const Duration(seconds: 2));
-                            final ok = await NativeSmsBridge
-                                .isIgnoringBatteryOptimizations();
+                                await NativeSmsBridge.requestIgnoreBatteryOptimizations();
+                                await Future.delayed(
+                                  const Duration(seconds: 2),
+                                );
+                                final ok =
+                                    await NativeSmsBridge.isIgnoringBatteryOptimizations();
                             if (mounted) setState(() => _batteryOk = ok);
                           },
                           style: OutlinedButton.styleFrom(
                               foregroundColor: ink,
                               side: BorderSide(color: outlineColor),
-                              padding: const EdgeInsets.symmetric(vertical: 12),
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 12,
+                                ),
                               shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(12))),
-                          icon: const Icon(Icons.battery_saver_outlined,
-                              size: 18, color: orange),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                              ),
+                              icon: const Icon(
+                                Icons.battery_saver_outlined,
+                                size: 18,
+                                color: orange,
+                              ),
                           label: const Text('عمل دائم'),
-                        )),
-                    ]),
+                            ),
+                          ),
                   ],
-                ])),
+                    ),
+                  ],
+                ],
+              ),
+            ),
             if (!locked) ...[
               const SizedBox(height: 14),
               card(
@@ -1230,49 +1578,68 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                       return Expanded(
                           child: Padding(
                         padding: EdgeInsets.only(
-                            left: slot == 1 ? 6 : 0, right: slot == 2 ? 6 : 0),
+                              left: slot == 1 ? 6 : 0,
+                              right: slot == 2 ? 6 : 0,
+                            ),
                         child: InkWell(
                           onTap: locked
                               ? null
                               : () async {
                                   setState(() => _localSimSlot = slot);
                                   await _saveSettings();
-                                  _addLog('تم تغيير الشريحة',
-                                      'الإرسال الآن من ${_simLabel(slot)}');
+                                      _addLog(
+                                        'تم تغيير الشريحة',
+                                        'الإرسال الآن من ${_simLabel(slot)}',
+                                      );
                                 },
                           borderRadius: BorderRadius.circular(14),
                           child: Container(
                             padding: const EdgeInsets.symmetric(
-                                vertical: 14, horizontal: 8),
+                                  vertical: 14,
+                                  horizontal: 8,
+                                ),
                             decoration: BoxDecoration(
                               color: selected ? softOrange : plainSurface,
                               borderRadius: BorderRadius.circular(14),
                               border: Border.all(
                                   color: selected ? orange : outlineColor,
-                                  width: selected ? 1.6 : 1),
+                                    width: selected ? 1.6 : 1,
+                                  ),
                             ),
                             child: Row(
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 children: [
                                   if (selected)
-                                    const Icon(Icons.check_circle,
-                                        color: orange, size: 18),
+                                      const Icon(
+                                        Icons.check_circle,
+                                        color: orange,
+                                        size: 18,
+                                      ),
                                   if (selected) const SizedBox(width: 6),
                                   Flexible(
-                                      child: Text(_simLabel(slot),
+                                      child: Text(
+                                        _simLabel(slot),
                                           overflow: TextOverflow.ellipsis,
                                           style: TextStyle(
                                               fontSize: 13.5,
                                               fontWeight: selected
                                                   ? FontWeight.w800
                                                   : FontWeight.w600,
-                                              color: selected ? orange : ink))),
-                                ]),
+                                          color: selected ? orange : ink,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                  ],
                           ),
                         ),
-                      ));
-                    }).toList()),
-                  ])),
             ],
             const SizedBox(height: 14),
             card(
@@ -1283,30 +1650,43 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                   const SizedBox(height: 12),
                   Text(
                       'الهاتف مربوط بنظام يد بيد جاهزاً. امنح الصلاحيات ثم ابدأ الإرسال.',
-                      style:
-                          TextStyle(fontSize: 13, color: muted, height: 1.6)),
+                    style: TextStyle(fontSize: 13, color: muted, height: 1.6),
+                  ),
                   const SizedBox(height: 14),
                   OutlinedButton.icon(
-                    onPressed: _testing ? null : _testConnection,
+                    onPressed: (_testing || _rateLimitSeconds > 0)
+                        ? null
+                        : _testConnection,
                     style: OutlinedButton.styleFrom(
                         foregroundColor: orange,
                         side: const BorderSide(color: orange),
                         padding: const EdgeInsets.symmetric(vertical: 13),
                         shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12)),
-                        textStyle:
-                            const TextStyle(fontWeight: FontWeight.w800)),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      textStyle: const TextStyle(fontWeight: FontWeight.w800),
+                    ),
                     icon: _testing
                         ? const SizedBox(
                             width: 18,
                             height: 18,
                             child: CircularProgressIndicator(
-                                strokeWidth: 2, color: orange))
+                              strokeWidth: 2,
+                              color: orange,
+                            ),
+                          )
                         : const Icon(Icons.cloud_done_outlined, size: 19),
-                    label:
-                        Text(_testing ? 'جارٍ التأكد…' : 'التأكد من الاتصال'),
+                    label: Text(
+                      _testing
+                          ? 'جارٍ التأكد…'
+                          : _rateLimitSeconds > 0
+                          ? 'التأكد بعد ${formatCountdownClock(_rateLimitSeconds)}'
+                          : 'التأكد من الاتصال',
+                    ),
                   ),
-                ])),
+                ],
+              ),
+                  ),
             const SizedBox(height: 14),
             card(
                 child: Column(
@@ -1317,18 +1697,24 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                   if (_logs.isEmpty)
                     Padding(
                         padding: const EdgeInsets.symmetric(vertical: 10),
-                        child: Column(children: [
+                      child: Column(
+                        children: [
                           const AppLottie(
                             asset: AppLottieAssets.phoneVerification,
                             size: 130,
                           ),
                           const SizedBox(height: 6),
-                          Text('لا توجد عمليات بعد.',
+                          Text(
+                            'لا توجد عمليات بعد.',
                               textAlign: TextAlign.center,
-                              style: TextStyle(color: muted, fontSize: 13)),
-                        ]))
+                            style: TextStyle(color: muted, fontSize: 13),
+                          ),
+                        ],
+                      ),
+                    )
                   else
-                    ..._logs.map((entry) => Padding(
+                    ..._logs.map(
+                      (entry) => Padding(
                           padding: const EdgeInsets.symmetric(vertical: 9),
                           child: Row(
                               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1344,7 +1730,8 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                                           : (isDark
                                               ? const Color(0xFF12332E)
                                               : const Color(0xFFE6F7F3)),
-                                      borderRadius: BorderRadius.circular(10)),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
                                   child: Icon(
                                       entry.isError
                                           ? Icons.error_outline
@@ -1352,33 +1739,45 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                                       size: 18,
                                       color: entry.isError
                                           ? const Color(0xFFDC2626)
-                                          : const Color(0xFF0D9488)),
+                                    : const Color(0xFF0D9488),
+                              ),
                                 ),
                                 const SizedBox(width: 10),
                                 Expanded(
                                     child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
+                                crossAxisAlignment: CrossAxisAlignment.start,
                                         children: [
-                                      Text(entry.title,
+                                  Text(
+                                    entry.title,
                                           style: TextStyle(
                                               fontSize: 13.5,
                                               fontWeight: FontWeight.w700,
-                                              color: ink)),
+                                      color: ink,
+                                    ),
+                                  ),
                                       const SizedBox(height: 2),
-                                      Text(entry.detail,
+                                  Text(
+                                    entry.detail,
                                           style: TextStyle(
                                               fontSize: 12.5,
                                               color: muted,
-                                              height: 1.45)),
-                                    ])),
+                                      height: 1.45,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                                 Text(
                                     '${entry.time.hour.toString().padLeft(2, '0')}:${entry.time.minute.toString().padLeft(2, '0')}',
-                                    style: TextStyle(
-                                        fontSize: 11.5, color: muted)),
-                              ]),
-                        )),
-                ])),
+                              style: TextStyle(fontSize: 11.5, color: muted),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
           ],
         ),
       ),
@@ -1391,22 +1790,33 @@ class _StatTile extends StatelessWidget {
   final String value;
   final Color color;
 
-  const _StatTile(
-      {required this.label, required this.value, required this.color});
+  const _StatTile({
+    required this.label,
+    required this.value,
+    required this.color,
+  });
 
   @override
   Widget build(BuildContext context) {
     return Column(
       children: [
-        Text(value,
+        Text(
+          value,
             style: TextStyle(
-                fontSize: 24, fontWeight: FontWeight.bold, color: color)),
-        Text(label,
+            fontSize: 24,
+            fontWeight: FontWeight.bold,
+            color: color,
+          ),
+        ),
+        Text(
+          label,
             style: TextStyle(
                 fontSize: 12,
                 color: Theme.of(context).brightness == Brightness.dark
                     ? const Color(0xFFB6BCC7)
-                    : const Color(0xFF6B7280))),
+                : const Color(0xFF6B7280),
+          ),
+        ),
       ],
     );
   }
