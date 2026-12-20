@@ -24,10 +24,10 @@ class GatewayBlockedException implements Exception {
 
 /// Returns the block reason for a 403 gateway response, or null when
 /// the response is not an admin block/delete.
-GatewayBlockReason? _blockReason(http.Response res) {
-  if (res.statusCode != 403) return null;
+GatewayBlockReason? gatewayBlockReasonForError(int statusCode, String body) {
+  if (statusCode != 403) return null;
   try {
-    final data = jsonDecode(res.body);
+    final data = jsonDecode(body);
     if (data is! Map) return null;
     return switch (data['code']) {
       'device_deleted' => GatewayBlockReason.deviceDeleted,
@@ -41,32 +41,61 @@ GatewayBlockReason? _blockReason(http.Response res) {
   }
 }
 
-void _throwIfBlocked(http.Response res) {
-  final reason = _blockReason(res);
-  if (reason != null) throw GatewayBlockedException(reason);
-  if (res.statusCode == 401 || res.statusCode == 403) {
-    try {
-      final data = jsonDecode(res.body);
-      if (data is Map) {
-        if (data['code'] == 'device_login_required') {
-          throw const GatewayAuthException(GatewayAuthKind.loginRequired);
-        }
-        if (data['code'] == 'device_pending_approval') {
-          throw const GatewayAuthException(GatewayAuthKind.pendingApproval);
-        }
-        if (data['code'] == 'device_mismatch') {
-          throw const GatewayAuthException(GatewayAuthKind.deviceMismatch);
-        }
-      }
-    } on GatewayAuthException {
-      rethrow;
-    } catch (_) {}
-  }
+/// Why this device may not send yet. Each state has its own Arabic
+/// message — a rejected connection key, a wrong device password, a
+/// missing login and a pending approval must never be conflated with
+/// each other or with an admin block.
+enum GatewayAuthKind {
+  loginRequired,
+  pendingApproval,
+  deviceMismatch,
+  invalidCredentials,
+  gatewayKeyRejected,
 }
 
-/// Why this device may not send yet: it must log in first, or the
-/// system admin has not approved it yet.
-enum GatewayAuthKind { loginRequired, pendingApproval, deviceMismatch }
+/// Plain Arabic message for each auth state, shown as-is in the app.
+String gatewayAuthMessage(GatewayAuthKind kind) => switch (kind) {
+      GatewayAuthKind.loginRequired =>
+        'يجب تسجيل الدخول بحساب الجهاز أولاً قبل أن يبدأ هذا الجهاز بالإرسال.',
+      GatewayAuthKind.pendingApproval =>
+        'تم تسجيل الدخول، والجهاز بانتظار سماح مدير النظام قبل أن يبدأ الإرسال.',
+      GatewayAuthKind.deviceMismatch =>
+        'هذا الحساب مرتبط بهاتف آخر، راجع مدير النظام.',
+      GatewayAuthKind.invalidCredentials =>
+        'اسم المستخدم أو كلمة المرور غير صحيحة.',
+      GatewayAuthKind.gatewayKeyRejected =>
+        'تعذر التحقق من اتصال التطبيق بالنظام، راجع مدير النظام.',
+    };
+
+/// Maps a gateway error response to its auth state, or null when the
+/// response is not an auth state (network/server errors stay generic).
+GatewayAuthKind? gatewayAuthKindForError(int statusCode, String body) {
+  String? code;
+  try {
+    final data = jsonDecode(body);
+    if (data is Map) code = data['code']?.toString();
+  } catch (_) {}
+  return switch (code) {
+    'device_login_required' => GatewayAuthKind.loginRequired,
+    'device_pending_approval' => GatewayAuthKind.pendingApproval,
+    'device_mismatch' => GatewayAuthKind.deviceMismatch,
+    'invalid_credentials' => GatewayAuthKind.invalidCredentials,
+    'invalid_gateway_key' ||
+    'gateway_key_not_configured' =>
+      GatewayAuthKind.gatewayKeyRejected,
+    // A bare 401 from the gateway is the connection-key check (the
+    // device login answers invalid_credentials with its own code),
+    // never an admin block and never a wrong device password.
+    _ => statusCode == 401 ? GatewayAuthKind.gatewayKeyRejected : null,
+  };
+}
+
+void _throwIfBlocked(http.Response res) {
+  final reason = gatewayBlockReasonForError(res.statusCode, res.body);
+  if (reason != null) throw GatewayBlockedException(reason);
+  final kind = gatewayAuthKindForError(res.statusCode, res.body);
+  if (kind != null) throw GatewayAuthException(kind);
+}
 
 class GatewayAuthException implements Exception {
   final GatewayAuthKind kind;
@@ -335,8 +364,8 @@ class GatewayClient {
     if (res.statusCode == 409) {
       throw const GatewayAuthException(GatewayAuthKind.deviceMismatch);
     }
-    if (res.statusCode == 401 || res.statusCode == 422) {
-      throw const GatewayAuthException(GatewayAuthKind.loginRequired);
+    if (res.statusCode == 422) {
+      throw const GatewayAuthException(GatewayAuthKind.invalidCredentials);
     }
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw Exception('Login HTTP ${res.statusCode}');
