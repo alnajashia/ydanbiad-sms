@@ -102,6 +102,123 @@ class GatewayAuthException implements Exception {
   const GatewayAuthException(this.kind);
 }
 
+/// Thrown when the server temporarily stops login attempts for this
+/// account (too many wrong passwords): HTTP 429 with
+/// `code: too_many_attempts`. The block is per account/phone, not per
+/// device, and [retryAfterSeconds] says how long login stays stopped
+/// for that account, so the login screen can count it down live.
+class GatewayTooManyAttemptsException implements Exception {
+  final int retryAfterSeconds;
+
+  /// Arabic message sent by the server, when it sends one. The login
+  /// screen shows its own updating countdown instead of this static
+  /// text, whose duration would go stale as the seconds tick down.
+  final String? serverMessage;
+
+  const GatewayTooManyAttemptsException({
+    required this.retryAfterSeconds,
+    this.serverMessage,
+  });
+}
+
+/// Wait used when a 429 arrives without any duration: the user is
+/// still told a clear wait and the button still counts down, and a
+/// fresh attempt after it re-reads the server's real remaining time.
+const int gatewayDefaultLoginWaitSeconds = 60;
+
+int? _secondsValue(Object? value) {
+  if (value is num) return value.toInt();
+  if (value is String) return int.tryParse(value.trim());
+  return null;
+}
+
+/// Parses a login 429 into [GatewayTooManyAttemptsException], or
+/// returns null when the response is not a 429.
+///
+/// Duration order: body `retry_after_seconds` (then `retry_after`),
+/// then the `Retry-After` header (integer seconds, as the backend
+/// sends it), then [gatewayDefaultLoginWaitSeconds]. The result is
+/// clamped to 1 second .. 24 hours so the countdown always runs and
+/// always ends.
+GatewayTooManyAttemptsException? gatewayTooManyAttemptsForError(
+  int statusCode,
+  String body, {
+  String? retryAfterHeader,
+}) {
+  if (statusCode != 429) return null;
+  String? serverMessage;
+  int? seconds;
+  try {
+    final data = jsonDecode(body);
+    if (data is Map) {
+      seconds = _secondsValue(data['retry_after_seconds']) ??
+          _secondsValue(data['retry_after']);
+      final message = data['message']?.toString().trim();
+      if (message != null && message.isNotEmpty) serverMessage = message;
+    }
+  } catch (_) {}
+  seconds ??= _secondsValue(retryAfterHeader);
+  return GatewayTooManyAttemptsException(
+    retryAfterSeconds:
+        (seconds ?? gatewayDefaultLoginWaitSeconds).clamp(1, 24 * 60 * 60),
+    serverMessage: serverMessage,
+  );
+}
+
+/// Seconds still to wait until [until], rounded up so the countdown
+/// shows 1 during the last partial second and 0 only once the wait
+/// has really ended.
+int loginWaitRemainingSeconds(DateTime until, DateTime now) {
+  final millis = until.difference(now).inMilliseconds;
+  if (millis <= 0) return 0;
+  return (millis + 999) ~/ 1000;
+}
+
+String _arabicUnit(
+    int value, String one, String two, String few, String many) {
+  if (value == 1) return one;
+  if (value == 2) return two;
+  if (value >= 3 && value <= 10) return '$value $few';
+  return '$value $many';
+}
+
+/// Plain Arabic duration, e.g. «45 ثانية», «دقيقتين و35 ثانية»,
+/// «ساعة و5 دقائق». Zero parts are dropped, except that a zero wait
+/// reads «0 ثانية».
+String formatWaitDurationArabic(int totalSeconds) {
+  final seconds = totalSeconds < 0 ? 0 : totalSeconds;
+  final hours = seconds ~/ 3600;
+  final minutes = (seconds % 3600) ~/ 60;
+  final rest = seconds % 60;
+  final parts = <String>[
+    if (hours > 0)
+      _arabicUnit(hours, 'ساعة واحدة', 'ساعتين', 'ساعات', 'ساعة'),
+    if (minutes > 0)
+      _arabicUnit(minutes, 'دقيقة واحدة', 'دقيقتين', 'دقائق', 'دقيقة'),
+    if (rest > 0 || (hours == 0 && minutes == 0))
+      _arabicUnit(rest, 'ثانية واحدة', 'ثانيتين', 'ثوانٍ', 'ثانية'),
+  ];
+  return parts.join(' و');
+}
+
+/// Updating plain-Arabic login wait message for the countdown.
+String loginWaitMessageArabic(int remainingSeconds) =>
+    'تم إيقاف تسجيل الدخول مؤقتاً لهذا الحساب بسبب كثرة المحاولات. '
+    'يمكنك المحاولة من جديد بعد ${formatWaitDurationArabic(remainingSeconds)}.';
+
+/// Clock form of the countdown for the login button: `00:45`,
+/// `02:35`, or `1:05:00` past an hour.
+String formatCountdownClock(int totalSeconds) {
+  final seconds = totalSeconds < 0 ? 0 : totalSeconds;
+  final hours = seconds ~/ 3600;
+  final minutes = (seconds % 3600) ~/ 60;
+  final rest = seconds % 60;
+  String two(int value) => value.toString().padLeft(2, '0');
+  return hours > 0
+      ? '$hours:${two(minutes)}:${two(rest)}'
+      : '${two(minutes)}:${two(rest)}';
+}
+
 class GatewayConfig {
   final bool enabled;
   final bool connectionBlocked;
@@ -360,6 +477,15 @@ class GatewayClient {
     final res = await _httpClient
         .post(uri, headers: _headers(deviceName), body: jsonEncode(payload))
         .timeout(const Duration(seconds: 15));
+    // Too many wrong passwords for this account: login is stopped
+    // for a while. Checked before the generic auth mapping so the
+    // login screen gets the wait duration and can count it down.
+    final tooManyAttempts = gatewayTooManyAttemptsForError(
+      res.statusCode,
+      res.body,
+      retryAfterHeader: res.headers['retry-after'],
+    );
+    if (tooManyAttempts != null) throw tooManyAttempts;
     _throwIfBlocked(res);
     if (res.statusCode == 409) {
       throw const GatewayAuthException(GatewayAuthKind.deviceMismatch);
