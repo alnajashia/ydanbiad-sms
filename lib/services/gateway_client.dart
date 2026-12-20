@@ -2,8 +2,26 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'native_sms.dart';
 
+/// Thrown when the system admin has fully blocked this app from
+/// connecting to the server (total stop). The app must stop polling
+/// and sending until the admin allows it again and the user restarts.
+class GatewayBlockedException implements Exception {
+  const GatewayBlockedException();
+}
+
+bool _isBlocked(http.Response res) {
+  if (res.statusCode != 403) return false;
+  try {
+    final data = jsonDecode(res.body);
+    return data is Map && data['code'] == 'sms_connection_blocked';
+  } catch (_) {
+    return false;
+  }
+}
+
 class GatewayConfig {
   final bool enabled;
+  final bool connectionBlocked;
   final int? preferredSimSlot; // 1, 2, or null
   final bool lockSimSelection; // true = backend forces preferredSimSlot & disables local picker
   final int pollIntervalSeconds;
@@ -11,6 +29,7 @@ class GatewayConfig {
 
   const GatewayConfig({
     this.enabled = true,
+    this.connectionBlocked = false,
     this.preferredSimSlot = 1,
     this.lockSimSelection = false,
     this.pollIntervalSeconds = 5,
@@ -20,6 +39,7 @@ class GatewayConfig {
   factory GatewayConfig.fromJson(Map<String, dynamic> json) {
     return GatewayConfig(
       enabled: json['enabled'] == true,
+      connectionBlocked: json['connection_blocked'] == true,
       preferredSimSlot: (json['preferred_sim_slot'] as num?)?.toInt(),
       lockSimSelection: json['lock_sim_selection'] == true,
       pollIntervalSeconds: ((json['poll_interval_seconds'] as num?)?.toInt() ?? 5).clamp(3, 60),
@@ -96,6 +116,7 @@ class GatewayClient {
       'available_sims': jsonEncode(sims.map((s) => s.toJson()).toList()),
     });
     final res = await _httpClient.get(uri, headers: _headers(deviceName)).timeout(const Duration(seconds: 15));
+    if (_isBlocked(res)) throw const GatewayBlockedException();
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw Exception('HTTP ${res.statusCode}: ${res.body}');
     }
@@ -114,6 +135,7 @@ class GatewayClient {
       'available_sims': jsonEncode(sims.map((s) => s.toJson()).toList()),
     });
     final res = await _httpClient.get(uri, headers: _headers(deviceName)).timeout(const Duration(seconds: 15));
+    if (_isBlocked(res)) throw const GatewayBlockedException();
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw Exception('HTTP ${res.statusCode}: ${res.body}');
     }
@@ -143,6 +165,7 @@ class GatewayClient {
     final res = await _httpClient
         .post(uri, headers: _headers(deviceName), body: jsonEncode(payload))
         .timeout(const Duration(seconds: 15));
+    if (_isBlocked(res)) throw const GatewayBlockedException();
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw Exception('Report HTTP ${res.statusCode}');
     }

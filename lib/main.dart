@@ -136,6 +136,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   bool _running = false;
   bool _pollingNow = false;
   bool _testing = false;
+  bool _blockedByAdmin = false;
 
   String _deviceName = 'Android';
   List<SimCardInfo> _sims = const [];
@@ -236,6 +237,23 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     );
   }
 
+  /// Total stop by the system admin: stop polling and the foreground
+  /// service completely. The user can press «بدء الإرسال» again only
+  /// after the admin allows the connection.
+  Future<void> _handleBlockedByAdmin() async {
+    _timer?.cancel();
+    _timer = null;
+    await NativeSmsBridge.stopForegroundService();
+    if (!mounted) return;
+    setState(() {
+      _running = false;
+      _blockedByAdmin = true;
+    });
+    _addLog('أوقف مدير النظام الاتصال',
+        'لن يتصل التطبيق بالنظام ولن يرسل أي رسالة حتى يسمح مدير النظام من جديد.',
+        isError: true);
+  }
+
   Future<void> _testConnection() async {
     await _saveSettings();
     setState(() => _testing = true);
@@ -244,13 +262,18 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
       final cfg =
           await client.fetchConfig(deviceName: _deviceName, sims: _sims);
       if (!mounted) return;
-      setState(() => _remoteConfig = cfg);
+      setState(() {
+        _remoteConfig = cfg;
+        _blockedByAdmin = false;
+      });
       _addLog(
         'متصل بنظام يد بيد',
         cfg.lockSimSelection
             ? 'الشريحة محددة من لوحة التحكم: الشريحة ${cfg.preferredSimSlot ?? 1}'
             : 'يمكنك اختيار الشريحة من هذا الهاتف',
       );
+    } on GatewayBlockedException {
+      await _handleBlockedByAdmin();
     } catch (e) {
       _addLog('تعذر الاتصال بنظام يد بيد', 'تأكد من الإنترنت ثم حاول من جديد.',
           isError: true);
@@ -306,6 +329,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
         setState(() {
           _remoteConfig = result.config;
           _lastPollAt = DateTime.now();
+          _blockedByAdmin = false;
         });
       }
 
@@ -335,6 +359,8 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
             'تم إرسال رسالة إلى ${maskPhoneForLog(msg.recipientPhone)}',
             'من الشريحة ${usedSlot ?? 1} — ${_purposeLabel(msg.purpose)}',
           );
+        } on GatewayBlockedException {
+          rethrow;
         } catch (e) {
           if (mounted) setState(() => _failedCount++);
           _addLog('تعذر إرسال رسالة إلى ${maskPhoneForLog(msg.recipientPhone)}',
@@ -348,6 +374,8 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
               simSlot: targetSlot,
               error: e.toString(),
             );
+          } on GatewayBlockedException {
+            rethrow;
           } catch (_) {}
         }
 
@@ -356,6 +384,8 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
               Duration(milliseconds: _remoteConfig.sendDelayMs));
         }
       }
+    } on GatewayBlockedException {
+      await _handleBlockedByAdmin();
     } catch (e) {
       _addLog('تعذر الاتصال مؤقتاً', 'سيحاول الهاتف من جديد تلقائياً.',
           isError: true);
@@ -489,6 +519,29 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                             value: '${activeSlot ?? '-'}',
                             color: orange)),
                   ]),
+                  if (_blockedByAdmin) ...[
+                    const SizedBox(height: 14),
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: isDark
+                            ? const Color(0xFF3B1D1D)
+                            : const Color(0xFFFEE2E2),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Text(
+                        'أوقف مدير النظام الاتصال بهذا التطبيق. لن يتصل ولن يرسل أي رسالة حتى يسمح مدير النظام من جديد، ثم اضغط «بدء الإرسال».',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                            fontSize: 13,
+                            height: 1.6,
+                            fontWeight: FontWeight.w700,
+                            color: isDark
+                                ? const Color(0xFFFCA5A5)
+                                : const Color(0xFF991B1B)),
+                      ),
+                    ),
+                  ],
                   if (_running) ...[
                     const SizedBox(height: 14),
                     const Center(
