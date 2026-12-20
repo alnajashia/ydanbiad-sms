@@ -4,31 +4,85 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'config.dart';
 import 'services/gateway_client.dart';
 import 'services/native_sms.dart';
+import 'widgets/app_lottie.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const YdanSmsSenderApp());
 }
 
-class YdanSmsSenderApp extends StatelessWidget {
+class YdanSmsSenderApp extends StatefulWidget {
   const YdanSmsSenderApp({super.key});
+
+  @override
+  State<YdanSmsSenderApp> createState() => _YdanSmsSenderAppState();
+}
+
+class _YdanSmsSenderAppState extends State<YdanSmsSenderApp> {
+  static const _kThemeMode = 'sms_theme_mode';
+
+  // Follows the phone by default; the in-app toggle cycles
+  // system -> light -> dark and the choice is persisted.
+  ThemeMode _themeMode = ThemeMode.system;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadThemeMode();
+  }
+
+  Future<void> _loadThemeMode() async {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getString(_kThemeMode);
+    if (!mounted || saved == null) return;
+    setState(() {
+      _themeMode = switch (saved) {
+        'light' => ThemeMode.light,
+        'dark' => ThemeMode.dark,
+        _ => ThemeMode.system,
+      };
+    });
+  }
+
+  Future<void> _cycleThemeMode() async {
+    final next = switch (_themeMode) {
+      ThemeMode.system => ThemeMode.light,
+      ThemeMode.light => ThemeMode.dark,
+      ThemeMode.dark => ThemeMode.system,
+    };
+    setState(() => _themeMode = next);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kThemeMode, next.name);
+  }
+
+  ThemeData _theme(Brightness brightness) => ThemeData(
+        useMaterial3: true,
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFFF05A1A),
+          brightness: brightness,
+        ),
+        scaffoldBackgroundColor: brightness == Brightness.dark
+            ? const Color(0xFF14161B)
+            : const Color(0xFFFFFBF7),
+        brightness: brightness,
+      );
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'يدبيد مرسل الرسائل',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorSchemeSeed: const Color(0xFFF05A1A),
-        scaffoldBackgroundColor: const Color(0xFFFFFBF7),
-        brightness: Brightness.light,
-      ),
+      theme: _theme(Brightness.light),
+      darkTheme: _theme(Brightness.dark),
+      themeMode: _themeMode,
       builder: (context, child) => Directionality(
         textDirection: TextDirection.rtl,
         child: child ?? const SizedBox.shrink(),
       ),
-      home: const GatewayHomePage(),
+      home: GatewayHomePage(
+        themeMode: _themeMode,
+        onCycleThemeMode: _cycleThemeMode,
+      ),
     );
   }
 }
@@ -48,7 +102,14 @@ class LogEntry {
 }
 
 class GatewayHomePage extends StatefulWidget {
-  const GatewayHomePage({super.key});
+  const GatewayHomePage({
+    super.key,
+    required this.themeMode,
+    required this.onCycleThemeMode,
+  });
+
+  final ThemeMode themeMode;
+  final VoidCallback onCycleThemeMode;
 
   @override
   State<GatewayHomePage> createState() => _GatewayHomePageState();
@@ -304,20 +365,29 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   }
 
   @override
-  @override
   Widget build(BuildContext context) {
     final locked = _remoteConfig.lockSimSelection;
     final activeSlot = _effectiveSimSlot;
     const orange = Color(0xFFF05A1A);
-    const ink = Color(0xFF1F2430);
-    const muted = Color(0xFF6B7280);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final ink = isDark ? const Color(0xFFF3F4F6) : const Color(0xFF1F2430);
+    final muted = isDark ? const Color(0xFFB6BCC7) : const Color(0xFF6B7280);
+    final cardColor = isDark ? const Color(0xFF1E2128) : Colors.white;
+    final borderColor =
+        isDark ? const Color(0xFF333945) : const Color(0xFFF1E4DA);
+    final softOrange =
+        isDark ? const Color(0xFF3A2417) : const Color(0xFFFFEDE3);
+    final plainSurface =
+        isDark ? const Color(0xFF262B34) : const Color(0xFFFAFAFA);
+    final outlineColor =
+        isDark ? const Color(0xFF3A4150) : const Color(0xFFE5E7EB);
 
     Widget card({required Widget child}) => Container(
           padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(
-            color: Colors.white,
+            color: cardColor,
             borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: const Color(0xFFF1E4DA)),
+            border: Border.all(color: borderColor),
           ),
           child: child,
         );
@@ -326,18 +396,17 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
             width: 38,
             height: 38,
             decoration: BoxDecoration(
-                color: const Color(0xFFFFEDE3),
-                borderRadius: BorderRadius.circular(12)),
+                color: softOrange, borderRadius: BorderRadius.circular(12)),
             child: Icon(icon, color: orange, size: 20),
           ),
           const SizedBox(width: 10),
           Text(text,
-              style: const TextStyle(
+              style: TextStyle(
                   fontSize: 16, fontWeight: FontWeight.w800, color: ink)),
         ]);
 
     return Scaffold(
-      backgroundColor: const Color(0xFFFFFBF7),
+      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
@@ -352,7 +421,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                     color: Colors.white, size: 28),
               ),
               const SizedBox(width: 12),
-              const Expanded(
+              Expanded(
                   child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -364,6 +433,22 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                     Text('ydanbiad sms sender',
                         style: TextStyle(fontSize: 13, color: muted)),
                   ])),
+              IconButton(
+                onPressed: widget.onCycleThemeMode,
+                tooltip: switch (widget.themeMode) {
+                  ThemeMode.system => 'المظهر: حسب الهاتف',
+                  ThemeMode.light => 'المظهر: فاتح',
+                  ThemeMode.dark => 'المظهر: ليلي',
+                },
+                icon: Icon(
+                  switch (widget.themeMode) {
+                    ThemeMode.system => Icons.brightness_auto_rounded,
+                    ThemeMode.light => Icons.light_mode_rounded,
+                    ThemeMode.dark => Icons.dark_mode_rounded,
+                  },
+                  color: orange,
+                ),
+              ),
             ]),
             const SizedBox(height: 18),
             card(
@@ -387,6 +472,37 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                             value: '${activeSlot ?? '-'}',
                             color: orange)),
                   ]),
+                  if (_running) ...[
+                    const SizedBox(height: 14),
+                    const Center(
+                      child: AppLottie(
+                        asset: AppLottieAssets.successConfirmation,
+                        size: 110,
+                        repeat: false,
+                      ),
+                    ),
+                    Text('الإرسال يعمل الآن',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w800,
+                            color: ink)),
+                    const SizedBox(height: 12),
+                    OutlinedButton.icon(
+                      onPressed: _toggleGateway,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: orange,
+                        side: const BorderSide(color: orange),
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14)),
+                        textStyle: const TextStyle(
+                            fontSize: 15, fontWeight: FontWeight.w800),
+                      ),
+                      icon: const Icon(Icons.stop_circle_outlined),
+                      label: const Text('إيقاف الإرسال'),
+                    ),
+                  ],
                   if (!_running) ...[
                     const SizedBox(height: 18),
                     FilledButton.icon(
@@ -409,7 +525,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                     Text(
                         'آخر اتصال بالنظام ${_lastPollAt!.hour.toString().padLeft(2, '0')}:${_lastPollAt!.minute.toString().padLeft(2, '0')}',
                         textAlign: TextAlign.center,
-                        style: const TextStyle(fontSize: 12.5, color: muted)),
+                        style: TextStyle(fontSize: 12.5, color: muted)),
                   ],
                   if (!_hasPerms || !_batteryOk) ...[
                     const SizedBox(height: 14),
@@ -420,7 +536,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                           onPressed: _requestPermissions,
                           style: OutlinedButton.styleFrom(
                               foregroundColor: ink,
-                              side: const BorderSide(color: Color(0xFFE5E7EB)),
+                              side: BorderSide(color: outlineColor),
                               padding: const EdgeInsets.symmetric(vertical: 12),
                               shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(12))),
@@ -447,7 +563,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                           },
                           style: OutlinedButton.styleFrom(
                               foregroundColor: ink,
-                              side: const BorderSide(color: Color(0xFFE5E7EB)),
+                              side: BorderSide(color: outlineColor),
                               padding: const EdgeInsets.symmetric(vertical: 12),
                               shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(12))),
@@ -470,8 +586,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                       locked
                           ? 'الشريحة محددة من لوحة التحكم: ${_simLabel(_remoteConfig.preferredSimSlot ?? 1)}'
                           : 'اختر الشريحة التي تُرسل منها الرسائل.',
-                      style: const TextStyle(
-                          fontSize: 13, color: muted, height: 1.5),
+                      style: TextStyle(fontSize: 13, color: muted, height: 1.5),
                     ),
                     const SizedBox(height: 14),
                     Row(
@@ -495,14 +610,10 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                             padding: const EdgeInsets.symmetric(
                                 vertical: 14, horizontal: 8),
                             decoration: BoxDecoration(
-                              color: selected
-                                  ? const Color(0xFFFFEDE3)
-                                  : const Color(0xFFFAFAFA),
+                              color: selected ? softOrange : plainSurface,
                               borderRadius: BorderRadius.circular(14),
                               border: Border.all(
-                                  color: selected
-                                      ? orange
-                                      : const Color(0xFFE5E7EB),
+                                  color: selected ? orange : outlineColor,
                                   width: selected ? 1.6 : 1),
                             ),
                             child: Row(
@@ -535,7 +646,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                     children: [
                   sectionTitle(Icons.link_rounded, 'الاتصال بالنظام'),
                   const SizedBox(height: 12),
-                  const Text(
+                  Text(
                       'الهاتف مربوط بنظام يد بيد جاهزاً. امنح الصلاحيات ثم ابدأ الإرسال.',
                       style:
                           TextStyle(fontSize: 13, color: muted, height: 1.6)),
@@ -569,11 +680,18 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                   sectionTitle(Icons.receipt_long_outlined, 'آخر العمليات'),
                   const SizedBox(height: 10),
                   if (_logs.isEmpty)
-                    const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 18),
-                        child: Text('لا توجد عمليات بعد.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(color: muted, fontSize: 13)))
+                    Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        child: Column(children: [
+                          const AppLottie(
+                            asset: AppLottieAssets.phoneVerification,
+                            size: 130,
+                          ),
+                          const SizedBox(height: 6),
+                          Text('لا توجد عمليات بعد.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: muted, fontSize: 13)),
+                        ]))
                   else
                     ..._logs.map((entry) => Padding(
                           padding: const EdgeInsets.symmetric(vertical: 9),
@@ -585,8 +703,12 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                                   height: 34,
                                   decoration: BoxDecoration(
                                       color: entry.isError
-                                          ? const Color(0xFFFEE2E2)
-                                          : const Color(0xFFE6F7F3),
+                                          ? (isDark
+                                              ? const Color(0xFF3B1D1D)
+                                              : const Color(0xFFFEE2E2))
+                                          : (isDark
+                                              ? const Color(0xFF12332E)
+                                              : const Color(0xFFE6F7F3)),
                                       borderRadius: BorderRadius.circular(10)),
                                   child: Icon(
                                       entry.isError
@@ -604,20 +726,20 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                                             CrossAxisAlignment.start,
                                         children: [
                                       Text(entry.title,
-                                          style: const TextStyle(
+                                          style: TextStyle(
                                               fontSize: 13.5,
                                               fontWeight: FontWeight.w700,
                                               color: ink)),
                                       const SizedBox(height: 2),
                                       Text(entry.detail,
-                                          style: const TextStyle(
+                                          style: TextStyle(
                                               fontSize: 12.5,
                                               color: muted,
                                               height: 1.45)),
                                     ])),
                                 Text(
                                     '${entry.time.hour.toString().padLeft(2, '0')}:${entry.time.minute.toString().padLeft(2, '0')}',
-                                    style: const TextStyle(
+                                    style: TextStyle(
                                         fontSize: 11.5, color: muted)),
                               ]),
                         )),
@@ -644,7 +766,12 @@ class _StatTile extends StatelessWidget {
         Text(value,
             style: TextStyle(
                 fontSize: 24, fontWeight: FontWeight.bold, color: color)),
-        Text(label, style: const TextStyle(fontSize: 12, color: Colors.grey)),
+        Text(label,
+            style: TextStyle(
+                fontSize: 12,
+                color: Theme.of(context).brightness == Brightness.dark
+                    ? const Color(0xFFB6BCC7)
+                    : const Color(0xFF6B7280))),
       ],
     );
   }
