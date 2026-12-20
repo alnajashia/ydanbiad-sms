@@ -487,21 +487,6 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                             fontSize: 14,
                             fontWeight: FontWeight.w800,
                             color: ink)),
-                    const SizedBox(height: 12),
-                    OutlinedButton.icon(
-                      onPressed: _toggleGateway,
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: orange,
-                        side: const BorderSide(color: orange),
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                        shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(14)),
-                        textStyle: const TextStyle(
-                            fontSize: 15, fontWeight: FontWeight.w800),
-                      ),
-                      icon: const Icon(Icons.stop_circle_outlined),
-                      label: const Text('إيقاف الإرسال'),
-                    ),
                   ],
                   if (!_running) ...[
                     const SizedBox(height: 18),
@@ -583,9 +568,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                     sectionTitle(Icons.sim_card_outlined, 'شريحة الإرسال'),
                     const SizedBox(height: 12),
                     Text(
-                      locked
-                          ? 'الشريحة محددة من لوحة التحكم: ${_simLabel(_remoteConfig.preferredSimSlot ?? 1)}'
-                          : 'اختر الشريحة التي تُرسل منها الرسائل.',
+                      'اختر الشريحة التي تُرسل منها الرسائل.',
                       style: TextStyle(fontSize: 13, color: muted, height: 1.5),
                     ),
                     const SizedBox(height: 14),

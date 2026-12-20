@@ -20,8 +20,9 @@
 3. شغّل:
    ```bash
    flutter pub get
-   flutter build apk --release
+   flutter build apk --release --dart-define=SMS_GATEWAY_KEY=YOUR_NEW_SECRET_KEY
    ```
+   *(المفتاح يُحقن وقت البناء فقط ولا يُحفظ في Git؛ الموظف لا يُدخل أي رابط أو مفتاح داخل التطبيق. بناء بدون `--dart-define` ينتج تطبيقاً بمفتاح فارغ لن يتصل.)*
 4. ثبّت ملف `build/app/outputs/flutter-apk/app-release.apk` على جهاز الأندرويد.
 5. في **CranL → Environment Variables** أضف مفتاحاً سرياً عشوائياً:
    ```env
