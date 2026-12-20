@@ -44,6 +44,33 @@ GatewayBlockReason? _blockReason(http.Response res) {
 void _throwIfBlocked(http.Response res) {
   final reason = _blockReason(res);
   if (reason != null) throw GatewayBlockedException(reason);
+  if (res.statusCode == 401 || res.statusCode == 403) {
+    try {
+      final data = jsonDecode(res.body);
+      if (data is Map) {
+        if (data['code'] == 'device_login_required') {
+          throw const GatewayAuthException(GatewayAuthKind.loginRequired);
+        }
+        if (data['code'] == 'device_pending_approval') {
+          throw const GatewayAuthException(GatewayAuthKind.pendingApproval);
+        }
+        if (data['code'] == 'device_mismatch') {
+          throw const GatewayAuthException(GatewayAuthKind.deviceMismatch);
+        }
+      }
+    } on GatewayAuthException {
+      rethrow;
+    } catch (_) {}
+  }
+}
+
+/// Why this device may not send yet: it must log in first, or the
+/// system admin has not approved it yet.
+enum GatewayAuthKind { loginRequired, pendingApproval, deviceMismatch }
+
+class GatewayAuthException implements Exception {
+  final GatewayAuthKind kind;
+  const GatewayAuthException(this.kind);
 }
 
 class GatewayConfig {
@@ -121,7 +148,20 @@ class DeviceRegistration {
   /// Effective settings for this device (global + per-device).
   final GatewayConfig config;
 
-  const DeviceRegistration({required this.config, this.deviceName});
+  /// 'approved' or 'pending_approval' when the server sends it.
+  final String? status;
+
+  /// Device session token, when the server issues one.
+  final String? deviceToken;
+
+  const DeviceRegistration({
+    required this.config,
+    this.deviceName,
+    this.status,
+    this.deviceToken,
+  });
+
+  bool get isApproved => status == null || status == 'approved';
 }
 
 class GatewayClient {
@@ -131,6 +171,10 @@ class GatewayClient {
   /// Persistent UUID of this phone, sent as `X-SMS-DEVICE-ID` on every
   /// gateway request so the server knows which device is calling.
   String deviceUuid = '';
+
+  /// Session token issued after a correct staff login and admin
+  /// approval; sent as `X-SMS-DEVICE-TOKEN` on every request.
+  String deviceToken = '';
 
   /// One persistent HTTP client reused for every request (connection
   /// keep-alive across polls) instead of a fresh client per call.
@@ -152,6 +196,7 @@ class GatewayClient {
         'Content-Type': 'application/json',
         'X-SMS-GATEWAY-KEY': gatewayKey,
         if (deviceUuid.isNotEmpty) 'X-SMS-DEVICE-ID': deviceUuid,
+        if (deviceToken.isNotEmpty) 'X-SMS-DEVICE-TOKEN': deviceToken,
         'X-Device-Name': deviceName,
       };
 
@@ -257,6 +302,56 @@ class GatewayClient {
     return DeviceRegistration(
       config: config,
       deviceName: (name == null || name.isEmpty) ? null : name,
+      status: (data['status'] ?? device?['status'])?.toString(),
+      deviceToken: (data['device_token'] as String?)?.trim(),
+    );
+  }
+
+  /// Logs this device in with a staff username and password. The
+  /// password is sent once and never stored. On correct credentials
+  /// the device is either approved (with a session token) or waiting
+  /// for the system admin to approve it.
+  Future<DeviceRegistration> loginDevice({
+    required String username,
+    required String password,
+    required String deviceName,
+    required List<SimCardInfo> sims,
+    String appVersion = '1.0.0',
+  }) async {
+    final uri = Uri.parse('$baseUrl/sms-gateway/devices/login');
+    final payload = <String, dynamic>{
+      'device_uuid': deviceUuid,
+      'name': deviceName,
+      'available_sims': sims.map((s) => s.toJson()).toList(),
+      'app_version': appVersion,
+      'platform': 'android',
+      'username': username,
+      'password': password,
+    };
+    final res = await _httpClient
+        .post(uri, headers: _headers(deviceName), body: jsonEncode(payload))
+        .timeout(const Duration(seconds: 15));
+    _throwIfBlocked(res);
+    if (res.statusCode == 409) {
+      throw const GatewayAuthException(GatewayAuthKind.deviceMismatch);
+    }
+    if (res.statusCode == 401 || res.statusCode == 422) {
+      throw const GatewayAuthException(GatewayAuthKind.loginRequired);
+    }
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw Exception('Login HTTP ${res.statusCode}');
+    }
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final device = data['device'] as Map<String, dynamic>?;
+    final settings =
+        ((data['settings'] ?? data['config']) as Map<String, dynamic>?) ??
+            const <String, dynamic>{};
+    final name = (device?['name'] as String?)?.trim();
+    return DeviceRegistration(
+      config: GatewayConfig.fromJson(settings),
+      deviceName: (name == null || name.isEmpty) ? null : name,
+      status: (data['status'] ?? device?['status'])?.toString(),
+      deviceToken: (data['device_token'] as String?)?.trim(),
     );
   }
 
