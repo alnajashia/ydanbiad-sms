@@ -304,7 +304,6 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   }
 
   @override
-  @override
   Widget build(BuildContext context) {
     final locked = _remoteConfig.lockSimSelection;
     final activeSlot = _effectiveSimSlot;
@@ -466,11 +465,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                       children: [
                     sectionTitle(Icons.sim_card_outlined, 'شريحة الإرسال'),
                     const SizedBox(height: 12),
-                    Text(
-                      locked
-                          ? 'الشريحة محددة من لوحة التحكم: ${_simLabel(_remoteConfig.preferredSimSlot ?? 1)}'
-                          : 'اختر الشريحة التي تُرسل منها الرسائل.',
-                      style: const TextStyle(
+                    const Text(
+                      'اختر الشريحة التي تُرسل منها الرسائل.',
+                      style: TextStyle(
                           fontSize: 13, color: muted, height: 1.5),
                     ),
                     const SizedBox(height: 14),
