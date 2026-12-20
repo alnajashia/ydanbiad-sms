@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'config.dart';
 import 'services/gateway_client.dart';
 import 'services/native_sms.dart';
 
@@ -53,12 +54,7 @@ class GatewayHomePage extends StatefulWidget {
 }
 
 class _GatewayHomePageState extends State<GatewayHomePage> {
-  static const _kBaseUrl = 'sms_gw_base_url';
-  static const _kApiKey = 'sms_gw_api_key';
   static const _kLocalSim = 'sms_gw_local_sim';
-
-  final _urlCtrl = TextEditingController(text: 'https://ydanbiad-gdlziw.cranl.net/api');
-  final _keyCtrl = TextEditingController();
 
   bool _hasPerms = false;
   bool _running = false;
@@ -97,19 +93,13 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   @override
   void dispose() {
     _timer?.cancel();
-    _urlCtrl.dispose();
-    _keyCtrl.dispose();
     super.dispose();
   }
 
   Future<void> _init() async {
     final prefs = await SharedPreferences.getInstance();
-    final savedUrl = prefs.getString(_kBaseUrl);
-    final savedKey = prefs.getString(_kApiKey);
     final savedSim = prefs.getInt(_kLocalSim);
 
-    if (savedUrl != null && savedUrl.isNotEmpty) _urlCtrl.text = savedUrl;
-    if (savedKey != null) _keyCtrl.text = savedKey;
     if (savedSim == 1 || savedSim == 2) _localSimSlot = savedSim!;
 
     final perms = await NativeSmsBridge.hasPermissions();
@@ -126,8 +116,6 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
 
   Future<void> _saveSettings() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_kBaseUrl, _urlCtrl.text.trim());
-    await prefs.setString(_kApiKey, _keyCtrl.text.trim());
     await prefs.setInt(_kLocalSim, _localSimSlot);
   }
 
@@ -155,14 +143,10 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   }
 
   Future<void> _testConnection() async {
-    if (_keyCtrl.text.trim().isEmpty) {
-      _addLog('مفتاح البوابة مطلوب', 'أدخل SMS_GATEWAY_KEY المطابق لما في CranL.', isError: true);
-      return;
-    }
     await _saveSettings();
     setState(() => _testing = true);
     try {
-      final client = GatewayClient(baseUrl: _urlCtrl.text.trim(), gatewayKey: _keyCtrl.text.trim());
+      final client = GatewayClient(baseUrl: AppConfig.baseUrl, gatewayKey: AppConfig.gatewayKey);
       final cfg = await client.fetchConfig(deviceName: _deviceName, sims: _sims);
       if (!mounted) return;
       setState(() => _remoteConfig = cfg);
@@ -194,10 +178,6 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
       await _requestPermissions();
       if (!_hasPerms) return;
     }
-    if (_keyCtrl.text.trim().isEmpty) {
-      _addLog('مفتاح البوابة مطلوب', 'أدخل SMS_GATEWAY_KEY أولاً.', isError: true);
-      return;
-    }
 
     await _saveSettings();
     await NativeSmsBridge.startForegroundService();
@@ -221,7 +201,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     if (!_running || _pollingNow) return;
     _pollingNow = true;
     try {
-      final client = GatewayClient(baseUrl: _urlCtrl.text.trim(), gatewayKey: _keyCtrl.text.trim());
+      final client = GatewayClient(baseUrl: AppConfig.baseUrl, gatewayKey: AppConfig.gatewayKey);
       final result = await client.fetchPending(deviceName: _deviceName, sims: _sims);
 
       if (mounted) {
@@ -445,33 +425,17 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const Text('إعدادات الاتصال بالسيرفر', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _urlCtrl,
-                    textDirection: TextDirection.ltr,
-                    decoration: const InputDecoration(
-                      labelText: 'رابط الباك إند (API Base URL)',
-                      border: OutlineInputBorder(),
-                      isDense: true,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: _keyCtrl,
-                    textDirection: TextDirection.ltr,
-                    obscureText: true,
-                    decoration: const InputDecoration(
-                      labelText: 'مفتاح البوابة (SMS_GATEWAY_KEY)',
-                      border: OutlineInputBorder(),
-                      isDense: true,
-                    ),
+                  const Text('الاتصال بالنظام', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'هذا التطبيق مربوط مسبقاً بنظام يد بيد. لا حاجة لإدخال أي رابط أو مفتاح؛ امنح الصلاحيات ثم شغّل الإرسال.',
+                    style: TextStyle(fontSize: 13, color: Colors.black54),
                   ),
                   const SizedBox(height: 12),
                   ElevatedButton.icon(
                     onPressed: _testing ? null : _testConnection,
                     icon: const Icon(Icons.cloud_done_outlined),
-                    label: Text(_testing ? 'جاري الاختبار...' : 'حفظ واختبار الاتصال'),
+                    label: Text(_testing ? 'جاري الاختبار...' : 'اختبار الاتصال'),
                   ),
                 ],
               ),
