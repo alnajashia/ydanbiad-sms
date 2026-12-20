@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'config.dart';
+import 'services/device_identity.dart';
 import 'services/gateway_client.dart';
 import 'services/native_sms.dart';
 import 'widgets/app_lottie.dart';
@@ -137,8 +138,14 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   bool _pollingNow = false;
   bool _testing = false;
   bool _blockedByAdmin = false;
+  bool _deletedByAdmin = false;
+  int _pollCount = 0;
 
-  String _deviceName = 'Android';
+  String _deviceName = 'هاتف أندرويد';
+
+  /// Name shown for this device; the system admin may rename it, and
+  /// the new name arrives with the registration response.
+  String? _displayName;
   List<SimCardInfo> _sims = const [];
   int _localSimSlot = 1;
   GatewayConfig _remoteConfig = const GatewayConfig();
@@ -180,6 +187,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   }
 
   Future<void> _init() async {
+    _client.deviceUuid = await DeviceIdentity.loadOrCreate();
     final prefs = await SharedPreferences.getInstance();
     final savedSim = prefs.getInt(_kLocalSim);
 
@@ -195,7 +203,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     setState(() {
       _hasPerms = perms;
       _batteryOk = batteryOk;
-      _deviceName = device;
+      _deviceName = (device.trim().isEmpty || device == 'Android Device')
+          ? 'هاتف أندرويد'
+          : device.trim();
       _sims = sims;
     });
   }
@@ -238,20 +248,40 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   }
 
   /// Total stop by the system admin: stop polling and the foreground
-  /// service completely. The user can press «بدء الإرسال» again only
-  /// after the admin allows the connection.
-  Future<void> _handleBlockedByAdmin() async {
+  /// service completely, with no automatic retry. The start button
+  /// returns so the user can try again after the admin unblocks the
+  /// device (a deleted device registers again as a new device).
+  Future<void> _handleBlockedByAdmin(
+      [GatewayBlockReason reason =
+          GatewayBlockReason.connectionBlocked]) async {
     _timer?.cancel();
     _timer = null;
     await NativeSmsBridge.stopForegroundService();
     if (!mounted) return;
+    final deleted = reason == GatewayBlockReason.deviceDeleted;
     setState(() {
       _running = false;
       _blockedByAdmin = true;
+      _deletedByAdmin = deleted;
     });
-    _addLog('أوقف مدير النظام الاتصال',
-        'لن يتصل التطبيق بالنظام ولن يرسل أي رسالة حتى يسمح مدير النظام من جديد.',
+    _addLog(
+        deleted
+            ? 'حذف مدير النظام هذا الجهاز من النظام'
+            : 'أوقف مدير النظام الاتصال بهذا الجهاز',
+        'لن يتصل التطبيق بالنظام ولن يرسل أي رسالة حتى يسمح مدير النظام من جديد، ثم اضغط «بدء الإرسال».',
         isError: true);
+  }
+
+  void _applyRegistration(DeviceRegistration registration) {
+    if (!mounted) return;
+    setState(() {
+      _remoteConfig = registration.config;
+      _blockedByAdmin = false;
+      _deletedByAdmin = false;
+      if (registration.deviceName != null) {
+        _displayName = registration.deviceName;
+      }
+    });
   }
 
   Future<void> _testConnection() async {
@@ -259,21 +289,19 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     setState(() => _testing = true);
     try {
       final client = _client;
-      final cfg =
-          await client.fetchConfig(deviceName: _deviceName, sims: _sims);
+      final registration =
+          await client.registerDevice(deviceName: _deviceName, sims: _sims);
       if (!mounted) return;
-      setState(() {
-        _remoteConfig = cfg;
-        _blockedByAdmin = false;
-      });
+      _applyRegistration(registration);
+      final cfg = registration.config;
       _addLog(
         'متصل بنظام يد بيد',
         cfg.lockSimSelection
             ? 'الشريحة محددة من لوحة التحكم: الشريحة ${cfg.preferredSimSlot ?? 1}'
             : 'يمكنك اختيار الشريحة من هذا الهاتف',
       );
-    } on GatewayBlockedException {
-      await _handleBlockedByAdmin();
+    } on GatewayBlockedException catch (e) {
+      await _handleBlockedByAdmin(e.reason);
     } catch (e) {
       _addLog('تعذر الاتصال بنظام يد بيد', 'تأكد من الإنترنت ثم حاول من جديد.',
           isError: true);
@@ -299,9 +327,26 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     }
 
     await _saveSettings();
+    try {
+      final registration = await _client.registerDevice(
+          deviceName: _deviceName, sims: _sims);
+      if (!mounted) return;
+      _applyRegistration(registration);
+    } on GatewayBlockedException catch (e) {
+      await _handleBlockedByAdmin(e.reason);
+      return;
+    } catch (e) {
+      _addLog('تعذر الاتصال بنظام يد بيد', 'تأكد من الإنترنت ثم حاول من جديد.',
+          isError: true);
+      return;
+    }
     await NativeSmsBridge.startForegroundService();
     setState(() => _running = true);
-    _addLog('بدأ الإرسال', 'سيُرسل الهاتف الرسائل الجديدة تلقائياً.');
+    _addLog(
+        'بدأ الإرسال',
+        _remoteConfig.enabled
+            ? 'سيُرسل الهاتف الرسائل الجديدة تلقائياً.'
+            : 'الإرسال موقوف من مدير النظام لهذا الجهاز، وسيبدأ وحده عند السماح به.');
 
     await _pollOnce();
     _scheduleNextPoll();
@@ -330,7 +375,21 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
           _remoteConfig = result.config;
           _lastPollAt = DateTime.now();
           _blockedByAdmin = false;
+          _deletedByAdmin = false;
+          if (result.deviceName != null && result.deviceName!.isNotEmpty) {
+            _displayName = result.deviceName;
+          }
         });
+      }
+
+      // Periodic re-registration keeps this device present in the
+      // system and picks up an admin rename or re-enable even while
+      // sending is paused for this device.
+      _pollCount++;
+      if (_pollCount % 20 == 0) {
+        final registration = await client.registerDevice(
+            deviceName: _deviceName, sims: _sims);
+        _applyRegistration(registration);
       }
 
       if (!result.config.enabled || result.messages.isEmpty) {
@@ -384,8 +443,8 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
               Duration(milliseconds: _remoteConfig.sendDelayMs));
         }
       }
-    } on GatewayBlockedException {
-      await _handleBlockedByAdmin();
+    } on GatewayBlockedException catch (e) {
+      await _handleBlockedByAdmin(e.reason);
     } catch (e) {
       _addLog('تعذر الاتصال مؤقتاً', 'سيحاول الهاتف من جديد تلقائياً.',
           isError: true);
@@ -477,7 +536,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                             fontSize: 22,
                             fontWeight: FontWeight.w900,
                             color: ink)),
-                    Text('ydanbiad sms sender',
+                    Text(_displayName ?? _deviceName,
                         style: TextStyle(fontSize: 13, color: muted)),
                   ])),
               IconButton(
@@ -530,7 +589,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                         borderRadius: BorderRadius.circular(14),
                       ),
                       child: Text(
-                        'أوقف مدير النظام الاتصال بهذا التطبيق. لن يتصل ولن يرسل أي رسالة حتى يسمح مدير النظام من جديد، ثم اضغط «بدء الإرسال».',
+                        _deletedByAdmin
+                            ? 'حذف مدير النظام هذا الجهاز من النظام. لن يتصل ولن يرسل أي رسالة. إذا سمح مدير النظام من جديد اضغط «بدء الإرسال».'
+                            : 'أوقف مدير النظام الاتصال بهذا الجهاز. لن يتصل ولن يرسل أي رسالة حتى يسمح مدير النظام من جديد، ثم اضغط «بدء الإرسال».',
                         textAlign: TextAlign.center,
                         style: TextStyle(
                             fontSize: 13,
@@ -539,6 +600,25 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                             color: isDark
                                 ? const Color(0xFFFCA5A5)
                                 : const Color(0xFF991B1B)),
+                      ),
+                    ),
+                  ],
+                  if (_running && !_remoteConfig.enabled) ...[
+                    const SizedBox(height: 14),
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: softOrange,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Text(
+                        'أوقف مدير النظام الإرسال من هذا الجهاز مؤقتاً. التطبيق متصل وسيبدأ الإرسال وحده عند السماح به.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                            fontSize: 13,
+                            height: 1.6,
+                            fontWeight: FontWeight.w700,
+                            color: ink),
                       ),
                     ),
                   ],
@@ -551,7 +631,10 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                         repeat: false,
                       ),
                     ),
-                    Text('الإرسال يعمل الآن',
+                    Text(
+                        _remoteConfig.enabled
+                            ? 'الإرسال يعمل الآن'
+                            : 'متصل — بانتظار سماح مدير النظام',
                         textAlign: TextAlign.center,
                         style: TextStyle(
                             fontSize: 14,
