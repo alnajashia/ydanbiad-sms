@@ -30,7 +30,8 @@ class SimCardInfo {
 }
 
 class NativeSmsBridge {
-  static const MethodChannel _channel = MethodChannel('com.ydanbiad.sms_sender/native');
+  static const MethodChannel _channel =
+      MethodChannel('com.ydanbiad.sms_sender/native');
 
   static Future<bool> hasPermissions() async {
     return (await _channel.invokeMethod<bool>('hasPermissions')) ?? false;
@@ -41,7 +42,8 @@ class NativeSmsBridge {
   }
 
   static Future<String> getDeviceName() async {
-    return (await _channel.invokeMethod<String>('getDeviceName')) ?? 'Android Device';
+    return (await _channel.invokeMethod<String>('getDeviceName')) ??
+        'Android Device';
   }
 
   static Future<List<SimCardInfo>> getSimCards() async {
@@ -72,6 +74,12 @@ class NativeSmsBridge {
 
   static Future<void> stopForegroundService() async {
     await _channel.invokeMethod('stopForegroundService');
+  }
+
+  static Future<bool> isIgnoringBatteryOptimizations() async {
+    return await _channel
+            .invokeMethod<bool>('isIgnoringBatteryOptimizations') ??
+        false;
   }
 
   static Future<void> requestIgnoreBatteryOptimizations() async {

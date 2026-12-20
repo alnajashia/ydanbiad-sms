@@ -11,7 +11,7 @@
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
 
     <application
-        android:label="يد بيد SMS Sender"
+        android:label="يدبيد مرسل الرسائل"
         android:name="${applicationName}"
         android:icon="@drawable/ic_launcher"
         android:usesCleartextTraffic="false">
