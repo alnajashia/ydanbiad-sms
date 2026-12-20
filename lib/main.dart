@@ -156,6 +156,15 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   bool _loggingIn = false;
   bool _showPassword = false;
   String? _loginError;
+
+  /// Temporary login stop after too many wrong passwords. The block
+  /// is per account/phone, so it is tied to the username that was
+  /// stopped: the countdown disables login only while that same
+  /// account is typed, and typing a different account re-enables it.
+  int _loginWaitSeconds = 0;
+  String? _loginWaitUsername;
+  DateTime? _loginWaitUntil;
+  Timer? _loginWaitTimer;
   Timer? _approvalTimer;
   final _usernameController = TextEditingController();
   final _passwordController = TextEditingController();
@@ -204,6 +213,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   void dispose() {
     _timer?.cancel();
     _approvalTimer?.cancel();
+    _loginWaitTimer?.cancel();
     _usernameController.dispose();
     _passwordController.dispose();
     _client.dispose();
@@ -362,10 +372,53 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     }
   }
 
+  static String _normaliseUsername(String value) =>
+      value.trim().toLowerCase();
+
+  /// True while the account currently typed is the stopped one and
+  /// its wait has not ended yet.
+  bool get _loginStoppedForCurrentAccount =>
+      _loginWaitSeconds > 0 &&
+      _loginWaitUsername != null &&
+      _normaliseUsername(_usernameController.text) == _loginWaitUsername;
+
+  /// Starts (or restarts) the live per-second countdown for the
+  /// stopped [username]. When it reaches zero the wait clears and
+  /// the login button enables itself again.
+  void _startLoginWait(String username, int seconds) {
+    _loginWaitTimer?.cancel();
+    _loginWaitUsername = _normaliseUsername(username);
+    _loginWaitUntil = DateTime.now().add(Duration(seconds: seconds));
+    setState(() {
+      _loginWaitSeconds = seconds;
+      _loginError = null;
+    });
+    _loginWaitTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      final until = _loginWaitUntil;
+      final remaining =
+          until == null ? 0 : loginWaitRemainingSeconds(until, DateTime.now());
+      if (remaining <= 0) {
+        _loginWaitTimer?.cancel();
+        _loginWaitTimer = null;
+        setState(() {
+          _loginWaitSeconds = 0;
+          _loginWaitUsername = null;
+          _loginWaitUntil = null;
+        });
+      } else if (remaining != _loginWaitSeconds) {
+        setState(() => _loginWaitSeconds = remaining);
+      }
+    });
+  }
+
   Future<void> _login() async {
     final username = _usernameController.text.trim();
     final password = _passwordController.text;
     if (username.isEmpty || password.isEmpty || _loggingIn) return;
+    // This account is stopped for a while; the countdown on screen
+    // says for how long. A different account is not stopped.
+    if (_loginStoppedForCurrentAccount) return;
     setState(() {
       _loggingIn = true;
       _loginError = null;
@@ -386,6 +439,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
         _pendingApproval = !registration.isApproved;
       });
       if (_pendingApproval) _startApprovalPolling();
+    } on GatewayTooManyAttemptsException catch (e) {
+      _passwordController.clear();
+      if (mounted) _startLoginWait(username, e.retryAfterSeconds);
     } on GatewayAuthException catch (e) {
       _passwordController.clear();
       if (mounted) {
@@ -409,6 +465,11 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     _timer?.cancel();
     _timer = null;
     _approvalTimer?.cancel();
+    _loginWaitTimer?.cancel();
+    _loginWaitTimer = null;
+    _loginWaitSeconds = 0;
+    _loginWaitUsername = null;
+    _loginWaitUntil = null;
     await NativeSmsBridge.stopForegroundService();
     await _secureStorage.delete(key: _kDeviceToken);
     _client.deviceToken = '';
@@ -704,6 +765,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
         isDark ? const Color(0xFF333945) : const Color(0xFFF1E4DA);
     final filled = _usernameController.text.trim().isNotEmpty &&
         _passwordController.text.isNotEmpty;
+    // Login stopped for this account: button stays grey and counts
+    // down each second until it enables itself again.
+    final loginStopped = _loginStoppedForCurrentAccount;
 
     InputDecoration fieldDecoration(String label, IconData icon,
             {Widget? suffix}) =>
@@ -783,7 +847,16 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                         ),
                       ),
                     ),
-                    if (_loginError != null) ...[
+                    if (loginStopped) ...[
+                      const SizedBox(height: 12),
+                      Text(loginWaitMessageArabic(_loginWaitSeconds),
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              height: 1.6,
+                              color: Color(0xFFDC2626))),
+                    ] else if (_loginError != null) ...[
                       const SizedBox(height: 12),
                       Text(_loginError!,
                           textAlign: TextAlign.center,
@@ -794,7 +867,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                     ],
                     const SizedBox(height: 18),
                     FilledButton(
-                      onPressed: (filled && !_loggingIn) ? _login : null,
+                      onPressed: (filled && !_loggingIn && !loginStopped)
+                          ? _login
+                          : null,
                       style: FilledButton.styleFrom(
                         backgroundColor: orange,
                         foregroundColor: Colors.white,
@@ -814,7 +889,10 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                               height: 20,
                               child: CircularProgressIndicator(
                                   strokeWidth: 2, color: Colors.white))
-                          : const Text('تسجيل الدخول'),
+                          : loginStopped
+                              ? Text(
+                                  'المحاولة بعد ${formatCountdownClock(_loginWaitSeconds)}')
+                              : const Text('تسجيل الدخول'),
                     ),
                   ]),
             ),
