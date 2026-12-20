@@ -16,11 +16,12 @@ class YdanSmsSenderApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'يد بيد SMS Sender',
+      title: 'يدبيد مرسل الرسائل',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
-        colorSchemeSeed: const Color(0xFF0F766E),
+        colorSchemeSeed: const Color(0xFFF05A1A),
+        scaffoldBackgroundColor: const Color(0xFFFFFBF7),
         brightness: Brightness.light,
       ),
       builder: (context, child) => Directionality(
@@ -57,6 +58,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   static const _kLocalSim = 'sms_gw_local_sim';
 
   bool _hasPerms = false;
+  bool _batteryOk = false;
   bool _running = false;
   bool _pollingNow = false;
   bool _testing = false;
@@ -103,12 +105,15 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     if (savedSim == 1 || savedSim == 2) _localSimSlot = savedSim!;
 
     final perms = await NativeSmsBridge.hasPermissions();
+    final batteryOk = await NativeSmsBridge.isIgnoringBatteryOptimizations();
     final device = await NativeSmsBridge.getDeviceName();
-    final sims = perms ? await NativeSmsBridge.getSimCards() : const <SimCardInfo>[];
+    final sims =
+        perms ? await NativeSmsBridge.getSimCards() : const <SimCardInfo>[];
 
     if (!mounted) return;
     setState(() {
       _hasPerms = perms;
+      _batteryOk = batteryOk;
       _deviceName = device;
       _sims = sims;
     });
@@ -122,14 +127,21 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   void _addLog(String title, String detail, {bool isError = false}) {
     if (!mounted) return;
     setState(() {
-      _logs.insert(0, LogEntry(time: DateTime.now(), title: title, detail: detail, isError: isError));
+      _logs.insert(
+          0,
+          LogEntry(
+              time: DateTime.now(),
+              title: title,
+              detail: detail,
+              isError: isError));
       if (_logs.length > 60) _logs.removeLast();
     });
   }
 
   Future<void> _requestPermissions() async {
     final ok = await NativeSmsBridge.requestPermissions();
-    final sims = ok ? await NativeSmsBridge.getSimCards() : const <SimCardInfo>[];
+    final sims =
+        ok ? await NativeSmsBridge.getSimCards() : const <SimCardInfo>[];
     if (!mounted) return;
     setState(() {
       _hasPerms = ok;
@@ -137,7 +149,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     });
     _addLog(
       ok ? 'تم منح الصلاحيات' : 'الصلاحيات ناقصة',
-      ok ? 'تم اكتشاف ${sims.length} شريحة اتصال.' : 'يرجى السماح بصلاحية إرسال الرسائل وحالة الهاتف.',
+      ok
+          ? 'تم اكتشاف ${sims.length} شريحة اتصال.'
+          : 'يرجى السماح بصلاحية إرسال الرسائل وحالة الهاتف.',
       isError: !ok,
     );
   }
@@ -146,18 +160,21 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     await _saveSettings();
     setState(() => _testing = true);
     try {
-      final client = GatewayClient(baseUrl: AppConfig.baseUrl, gatewayKey: AppConfig.gatewayKey);
-      final cfg = await client.fetchConfig(deviceName: _deviceName, sims: _sims);
+      final client = GatewayClient(
+          baseUrl: AppConfig.baseUrl, gatewayKey: AppConfig.gatewayKey);
+      final cfg =
+          await client.fetchConfig(deviceName: _deviceName, sims: _sims);
       if (!mounted) return;
       setState(() => _remoteConfig = cfg);
       _addLog(
-        'نجح الاتصال بالسيرفر',
+        'متصل بنظام يد بيد',
         cfg.lockSimSelection
-            ? 'الشريحة مقفولة من السيرفر على SIM ${cfg.preferredSimSlot ?? 1}'
-            : 'اختيار الشريحة متاح من الهاتف (فحص كل ${cfg.pollIntervalSeconds} ثوانٍ)',
+            ? 'الشريحة محددة من لوحة التحكم: الشريحة ${cfg.preferredSimSlot ?? 1}'
+            : 'يمكنك اختيار الشريحة من هذا الهاتف',
       );
     } catch (e) {
-      _addLog('فشل الاتصال بالسيرفر', e.toString(), isError: true);
+      _addLog('تعذر الاتصال بنظام يد بيد', 'تأكد من الإنترنت ثم حاول من جديد.',
+          isError: true);
     } finally {
       if (mounted) setState(() => _testing = false);
     }
@@ -170,7 +187,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
       await NativeSmsBridge.stopForegroundService();
       if (!mounted) return;
       setState(() => _running = false);
-      _addLog('تم إيقاف البوابة', 'لن يتم سحب أو إرسال رسائل جديدة.');
+      _addLog('توقف الإرسال', 'لن تُرسل رسائل جديدة حتى تشغّله من جديد.');
       return;
     }
 
@@ -182,7 +199,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     await _saveSettings();
     await NativeSmsBridge.startForegroundService();
     setState(() => _running = true);
-    _addLog('تم تشغيل البوابة', 'جاري مراقبة طابور رسائل يد بيد في الخلفية...');
+    _addLog('بدأ الإرسال', 'سيُرسل الهاتف الرسائل الجديدة تلقائياً.');
 
     await _pollOnce();
     _scheduleNextPoll();
@@ -191,7 +208,8 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   void _scheduleNextPoll() {
     _timer?.cancel();
     if (!_running) return;
-    _timer = Timer(Duration(seconds: _remoteConfig.pollIntervalSeconds), () async {
+    _timer =
+        Timer(Duration(seconds: _remoteConfig.pollIntervalSeconds), () async {
       await _pollOnce();
       _scheduleNextPoll();
     });
@@ -201,8 +219,10 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     if (!_running || _pollingNow) return;
     _pollingNow = true;
     try {
-      final client = GatewayClient(baseUrl: AppConfig.baseUrl, gatewayKey: AppConfig.gatewayKey);
-      final result = await client.fetchPending(deviceName: _deviceName, sims: _sims);
+      final client = GatewayClient(
+          baseUrl: AppConfig.baseUrl, gatewayKey: AppConfig.gatewayKey);
+      final result =
+          await client.fetchPending(deviceName: _deviceName, sims: _sims);
 
       if (mounted) {
         setState(() {
@@ -234,12 +254,14 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
           );
           if (mounted) setState(() => _sentCount++);
           _addLog(
-            'تم إرسال #${msg.id} إلى ${msg.recipientPhone}',
-            'عبر SIM ${usedSlot ?? "الافتراضية"} (${msg.purpose})',
+            'تم إرسال رسالة إلى ${msg.recipientPhone}',
+            'من الشريحة ${usedSlot ?? 1} — ${_purposeLabel(msg.purpose)}',
           );
         } catch (e) {
           if (mounted) setState(() => _failedCount++);
-          _addLog('فشل إرسال #${msg.id}', e.toString(), isError: true);
+          _addLog('تعذر إرسال رسالة إلى ${msg.recipientPhone}',
+              'تأكد من الشريحة والرصيد ثم حاول من جديد.',
+              isError: true);
           try {
             await client.reportResult(
               messageId: msg.id,
@@ -252,233 +274,356 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
         }
 
         if (i < result.messages.length - 1) {
-          await Future.delayed(Duration(milliseconds: _remoteConfig.sendDelayMs));
+          await Future.delayed(
+              Duration(milliseconds: _remoteConfig.sendDelayMs));
         }
       }
     } catch (e) {
-      _addLog('خطأ أثناء الفحص', e.toString(), isError: true);
+      _addLog('تعذر الاتصال مؤقتاً', 'سيحاول الهاتف من جديد تلقائياً.',
+          isError: true);
     } finally {
       _pollingNow = false;
     }
   }
 
+  String _purposeLabel(String purpose) => switch (purpose) {
+        'otp' || 'registration_otp' || 'forgot_password' => 'رمز تحقق',
+        'gateway_test' || 'test' => 'رسالة تجريبية',
+        'shipment_status' => 'تحديث حالة شحنة',
+        'account_activated' => 'تفعيل حساب',
+        _ => 'رسالة من النظام',
+      };
+
   String _simLabel(int slot) {
     final match = _sims.where((s) => s.slot == slot).toList();
-    if (match.isEmpty) return 'SIM $slot';
-    final carrier = match.first.carrier.isNotEmpty ? match.first.carrier : match.first.displayName;
-    return 'SIM $slot — $carrier';
+    if (match.isEmpty) return 'الشريحة $slot';
+    final carrier = match.first.carrier.isNotEmpty
+        ? match.first.carrier
+        : match.first.displayName;
+    return 'الشريحة $slot — $carrier';
   }
 
   @override
+  @override
   Widget build(BuildContext context) {
-    final lockedByServer = _remoteConfig.lockSimSelection;
+    final locked = _remoteConfig.lockSimSelection;
     final activeSlot = _effectiveSimSlot;
+    const orange = Color(0xFFF05A1A);
+    const ink = Color(0xFF1F2430);
+    const muted = Color(0xFF6B7280);
+
+    Widget card({required Widget child}) => Container(
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: const Color(0xFFF1E4DA)),
+          ),
+          child: child,
+        );
+    Widget sectionTitle(IconData icon, String text) => Row(children: [
+          Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+                color: const Color(0xFFFFEDE3),
+                borderRadius: BorderRadius.circular(12)),
+            child: Icon(icon, color: orange, size: 20),
+          ),
+          const SizedBox(width: 10),
+          Text(text,
+              style: const TextStyle(
+                  fontSize: 16, fontWeight: FontWeight.w800, color: ink)),
+        ]);
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('يد بيد SMS Sender'),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            child: Center(
-              child: Chip(
-                avatar: Icon(
-                  _running ? Icons.wifi_tethering : Icons.portable_wifi_off,
-                  size: 16,
-                  color: _running ? Colors.green.shade800 : Colors.grey.shade700,
-                ),
-                label: Text(_running ? 'نشط' : 'متوقف'),
-                backgroundColor: _running ? Colors.green.shade50 : Colors.grey.shade200,
+      backgroundColor: const Color(0xFFFFFBF7),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
+          children: [
+            Row(children: [
+              Container(
+                width: 52,
+                height: 52,
+                decoration: BoxDecoration(
+                    color: orange, borderRadius: BorderRadius.circular(16)),
+                child: const Icon(Icons.sms_rounded,
+                    color: Colors.white, size: 28),
               ),
-            ),
-          ),
-        ],
-      ),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          // Main Control Card
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceAround,
+              const SizedBox(width: 12),
+              const Expanded(
+                  child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                    Text('يدبيد مرسل الرسائل',
+                        style: TextStyle(
+                            fontSize: 22,
+                            fontWeight: FontWeight.w900,
+                            color: ink)),
+                    Text('ydanbiad sms sender',
+                        style: TextStyle(fontSize: 13, color: muted)),
+                  ])),
+            ]),
+            const SizedBox(height: 18),
+            card(
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      _StatTile(label: 'مرسلة', value: '$_sentCount', color: Colors.green),
-                      _StatTile(label: 'فاشلة', value: '$_failedCount', color: Colors.red),
-                      _StatTile(label: 'الشريحة الفعالة', value: 'SIM ${activeSlot ?? "-"}', color: Colors.teal),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
-                  FilledButton.icon(
-                    onPressed: _toggleGateway,
-                    style: FilledButton.styleFrom(
-                      backgroundColor: _running ? Colors.red.shade700 : const Color(0xFF0F766E),
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                    ),
-                    icon: Icon(_running ? Icons.stop_circle_outlined : Icons.play_arrow_rounded),
-                    label: Text(_running ? 'إيقاف بوابة الإرسال' : 'تشغيل بوابة الإرسال في الخلفية'),
-                  ),
-                  if (_lastPollAt != null) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      'آخر تواصل مع السيرفر: ${_lastPollAt!.hour.toString().padLeft(2, '0')}:${_lastPollAt!.minute.toString().padLeft(2, '0')}:${_lastPollAt!.second.toString().padLeft(2, '0')}',
-                      textAlign: TextAlign.center,
-                      style: Theme.of(context).textTheme.bodySmall,
+                  Row(children: [
+                    Expanded(
+                        child: _StatTile(
+                            label: 'رسالة أُرسلت',
+                            value: '$_sentCount',
+                            color: const Color(0xFF0D9488))),
+                    Expanded(
+                        child: _StatTile(
+                            label: 'لم تُرسل',
+                            value: '$_failedCount',
+                            color: const Color(0xFFDC2626))),
+                    Expanded(
+                        child: _StatTile(
+                            label: 'الشريحة الحالية',
+                            value: '${activeSlot ?? '-'}',
+                            color: orange)),
+                  ]),
+                  if (!_running) ...[
+                    const SizedBox(height: 18),
+                    FilledButton.icon(
+                      onPressed: _toggleGateway,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: orange,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(vertical: 16),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14)),
+                        textStyle: const TextStyle(
+                            fontSize: 15.5, fontWeight: FontWeight.w800),
+                      ),
+                      icon: const Icon(Icons.play_arrow_rounded),
+                      label: const Text('بدء الإرسال'),
                     ),
                   ],
-                  const SizedBox(height: 10),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      OutlinedButton.icon(
-                        onPressed: _requestPermissions,
-                        icon: Icon(_hasPerms ? Icons.verified_user : Icons.security, size: 18),
-                        label: Text(_hasPerms ? 'الصلاحيات مفعّلة' : 'منح صلاحيات SMS'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: () => NativeSmsBridge.requestIgnoreBatteryOptimizations(),
-                        icon: const Icon(Icons.battery_saver, size: 18),
-                        label: const Text('استثناء البطارية'),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
-
-          const SizedBox(height: 12),
-
-          // SIM Selection Card (respects backend lock_sim_selection!)
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Icon(
-                        lockedByServer ? Icons.lock : Icons.sim_card,
-                        color: lockedByServer ? Colors.red.shade700 : Colors.teal,
-                      ),
-                      const SizedBox(width: 8),
-                      const Text('اختيار شريحة الإرسال (SIM)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: lockedByServer ? Colors.red.shade50 : Colors.teal.shade50,
-                      borderRadius: BorderRadius.circular(8),
+                  if (_lastPollAt != null) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                        'آخر اتصال بالنظام ${_lastPollAt!.hour.toString().padLeft(2, '0')}:${_lastPollAt!.minute.toString().padLeft(2, '0')}',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 12.5, color: muted)),
+                  ],
+                  if (!_hasPerms || !_batteryOk) ...[
+                    const SizedBox(height: 14),
+                    Row(children: [
+                      if (!_hasPerms)
+                        Expanded(
+                            child: OutlinedButton.icon(
+                          onPressed: _requestPermissions,
+                          style: OutlinedButton.styleFrom(
+                              foregroundColor: ink,
+                              side: const BorderSide(color: Color(0xFFE5E7EB)),
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(12))),
+                          icon: Icon(
+                              _hasPerms
+                                  ? Icons.verified_user_outlined
+                                  : Icons.security_outlined,
+                              size: 18,
+                              color: orange),
+                          label: Text(
+                              _hasPerms ? 'الصلاحيات جاهزة' : 'منح الصلاحيات'),
+                        )),
+                      if (!_hasPerms && !_batteryOk) const SizedBox(width: 10),
+                      if (!_batteryOk)
+                        Expanded(
+                            child: OutlinedButton.icon(
+                          onPressed: () async {
+                            await NativeSmsBridge
+                                .requestIgnoreBatteryOptimizations();
+                            await Future.delayed(const Duration(seconds: 2));
+                            final ok = await NativeSmsBridge
+                                .isIgnoringBatteryOptimizations();
+                            if (mounted) setState(() => _batteryOk = ok);
+                          },
+                          style: OutlinedButton.styleFrom(
+                              foregroundColor: ink,
+                              side: const BorderSide(color: Color(0xFFE5E7EB)),
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(12))),
+                          icon: const Icon(Icons.battery_saver_outlined,
+                              size: 18, color: orange),
+                          label: const Text('عمل دائم'),
+                        )),
+                    ]),
+                  ],
+                ])),
+            if (!locked) ...[
+              const SizedBox(height: 14),
+              card(
+                  child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                    sectionTitle(Icons.sim_card_outlined, 'شريحة الإرسال'),
+                    const SizedBox(height: 12),
+                    Text(
+                      locked
+                          ? 'الشريحة محددة من لوحة التحكم: ${_simLabel(_remoteConfig.preferredSimSlot ?? 1)}'
+                          : 'اختر الشريحة التي تُرسل منها الرسائل.',
+                      style: const TextStyle(
+                          fontSize: 13, color: muted, height: 1.5),
                     ),
-                    child: Text(
-                      lockedByServer
-                          ? 'تم قفل اختيار الشريحة من لوحة التحكم/الباك إند — الشريحة المفروضة حالياً هي: ${_simLabel(_remoteConfig.preferredSimSlot ?? 1)}'
-                          : 'اختيار الشريحة مفتوح من الهاتف — يمكنك التبديل بين SIM 1 و SIM 2 بحرية.',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        color: lockedByServer ? Colors.red.shade900 : Colors.teal.shade900,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [1, 2].map((slot) {
+                    const SizedBox(height: 14),
+                    Row(
+                        children: [1, 2].map((slot) {
                       final selected = activeSlot == slot;
                       return Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 4),
-                          child: ChoiceChip(
-                            label: Text(_simLabel(slot), overflow: TextOverflow.ellipsis),
-                            selected: selected,
-                            onSelected: lockedByServer
-                                ? null // Disabled completely when backend locks SIM selection!
-                                : (_) async {
-                                    setState(() => _localSimSlot = slot);
-                                    await _saveSettings();
-                                    _addLog('تم تغيير الشريحة محلياً', 'الإرسال الآن عبر ${_simLabel(slot)}');
-                                  },
+                          child: Padding(
+                        padding: EdgeInsets.only(
+                            left: slot == 1 ? 6 : 0, right: slot == 2 ? 6 : 0),
+                        child: InkWell(
+                          onTap: locked
+                              ? null
+                              : () async {
+                                  setState(() => _localSimSlot = slot);
+                                  await _saveSettings();
+                                  _addLog('تم تغيير الشريحة',
+                                      'الإرسال الآن من ${_simLabel(slot)}');
+                                },
+                          borderRadius: BorderRadius.circular(14),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                vertical: 14, horizontal: 8),
+                            decoration: BoxDecoration(
+                              color: selected
+                                  ? const Color(0xFFFFEDE3)
+                                  : const Color(0xFFFAFAFA),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                  color: selected
+                                      ? orange
+                                      : const Color(0xFFE5E7EB),
+                                  width: selected ? 1.6 : 1),
+                            ),
+                            child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  if (selected)
+                                    const Icon(Icons.check_circle,
+                                        color: orange, size: 18),
+                                  if (selected) const SizedBox(width: 6),
+                                  Flexible(
+                                      child: Text(_simLabel(slot),
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                              fontSize: 13.5,
+                                              fontWeight: selected
+                                                  ? FontWeight.w800
+                                                  : FontWeight.w600,
+                                              color: selected ? orange : ink))),
+                                ]),
                           ),
                         ),
-                      );
-                    }).toList(),
-                  ),
-                ],
-              ),
-            ),
-          ),
-
-          const SizedBox(height: 12),
-
-          // Server Settings Card
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const Text('الاتصال بالنظام', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'هذا التطبيق مربوط مسبقاً بنظام يد بيد. لا حاجة لإدخال أي رابط أو مفتاح؛ امنح الصلاحيات ثم شغّل الإرسال.',
-                    style: TextStyle(fontSize: 13, color: Colors.black54),
-                  ),
+                      ));
+                    }).toList()),
+                  ])),
+            ],
+            const SizedBox(height: 14),
+            card(
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                  sectionTitle(Icons.link_rounded, 'الاتصال بالنظام'),
                   const SizedBox(height: 12),
-                  ElevatedButton.icon(
+                  const Text(
+                      'الهاتف مربوط بنظام يد بيد جاهزاً. امنح الصلاحيات ثم ابدأ الإرسال.',
+                      style:
+                          TextStyle(fontSize: 13, color: muted, height: 1.6)),
+                  const SizedBox(height: 14),
+                  OutlinedButton.icon(
                     onPressed: _testing ? null : _testConnection,
-                    icon: const Icon(Icons.cloud_done_outlined),
-                    label: Text(_testing ? 'جاري الاختبار...' : 'اختبار الاتصال'),
+                    style: OutlinedButton.styleFrom(
+                        foregroundColor: orange,
+                        side: const BorderSide(color: orange),
+                        padding: const EdgeInsets.symmetric(vertical: 13),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12)),
+                        textStyle:
+                            const TextStyle(fontWeight: FontWeight.w800)),
+                    icon: _testing
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                                strokeWidth: 2, color: orange))
+                        : const Icon(Icons.cloud_done_outlined, size: 19),
+                    label:
+                        Text(_testing ? 'جارٍ التأكد…' : 'التأكد من الاتصال'),
                   ),
-                ],
-              ),
-            ),
-          ),
-
-          const SizedBox(height: 12),
-
-          // Live Log Card
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text('سجل الإرسال الحي', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-                  const SizedBox(height: 8),
+                ])),
+            const SizedBox(height: 14),
+            card(
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                  sectionTitle(Icons.receipt_long_outlined, 'آخر العمليات'),
+                  const SizedBox(height: 10),
                   if (_logs.isEmpty)
                     const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 16),
-                      child: Center(child: Text('لا توجد عمليات بعد.', style: TextStyle(color: Colors.grey))),
-                    )
+                        padding: EdgeInsets.symmetric(vertical: 18),
+                        child: Text('لا توجد عمليات بعد.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: muted, fontSize: 13)))
                   else
-                    ..._logs.map((entry) => ListTile(
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          leading: Icon(
-                            entry.isError ? Icons.error_outline : Icons.check_circle_outline,
-                            color: entry.isError ? Colors.red : Colors.green,
-                            size: 20,
-                          ),
-                          title: Text(entry.title, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                          subtitle: Text(entry.detail, style: const TextStyle(fontSize: 12)),
-                          trailing: Text(
-                            '${entry.time.hour.toString().padLeft(2, '0')}:${entry.time.minute.toString().padLeft(2, '0')}',
-                            style: const TextStyle(fontSize: 11, color: Colors.grey),
-                          ),
+                    ..._logs.map((entry) => Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 9),
+                          child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Container(
+                                  width: 34,
+                                  height: 34,
+                                  decoration: BoxDecoration(
+                                      color: entry.isError
+                                          ? const Color(0xFFFEE2E2)
+                                          : const Color(0xFFE6F7F3),
+                                      borderRadius: BorderRadius.circular(10)),
+                                  child: Icon(
+                                      entry.isError
+                                          ? Icons.error_outline
+                                          : Icons.check_rounded,
+                                      size: 18,
+                                      color: entry.isError
+                                          ? const Color(0xFFDC2626)
+                                          : const Color(0xFF0D9488)),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                    child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                      Text(entry.title,
+                                          style: const TextStyle(
+                                              fontSize: 13.5,
+                                              fontWeight: FontWeight.w700,
+                                              color: ink)),
+                                      const SizedBox(height: 2),
+                                      Text(entry.detail,
+                                          style: const TextStyle(
+                                              fontSize: 12.5,
+                                              color: muted,
+                                              height: 1.45)),
+                                    ])),
+                                Text(
+                                    '${entry.time.hour.toString().padLeft(2, '0')}:${entry.time.minute.toString().padLeft(2, '0')}',
+                                    style: const TextStyle(
+                                        fontSize: 11.5, color: muted)),
+                              ]),
                         )),
-                ],
-              ),
-            ),
-          ),
-        ],
+                ])),
+          ],
+        ),
       ),
     );
   }
@@ -489,13 +634,16 @@ class _StatTile extends StatelessWidget {
   final String value;
   final Color color;
 
-  const _StatTile({required this.label, required this.value, required this.color});
+  const _StatTile(
+      {required this.label, required this.value, required this.color});
 
   @override
   Widget build(BuildContext context) {
     return Column(
       children: [
-        Text(value, style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: color)),
+        Text(value,
+            style: TextStyle(
+                fontSize: 24, fontWeight: FontWeight.bold, color: color)),
         Text(label, style: const TextStyle(fontSize: 12, color: Colors.grey)),
       ],
     );

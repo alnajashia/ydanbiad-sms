@@ -65,6 +65,10 @@ class MainActivity : FlutterActivity() {
                         stopService(Intent(this, SmsGatewayService::class.java))
                         result.success(true)
                     }
+                    "isIgnoringBatteryOptimizations" -> {
+                        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                        result.success(Build.VERSION.SDK_INT < Build.VERSION_CODES.M || pm.isIgnoringBatteryOptimizations(packageName))
+                    }
                     "requestIgnoreBatteryOptimizations" -> {
                         requestBatteryExemption()
                         result.success(true)
