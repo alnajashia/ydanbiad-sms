@@ -87,6 +87,19 @@ class _YdanSmsSenderAppState extends State<YdanSmsSenderApp> {
   }
 }
 
+/// Masks the middle digits of a phone number for display in the UI log,
+/// e.g. `781***009`. The full number is never shown on screen.
+String maskPhoneForLog(String phone) {
+  final value = phone.trim();
+  if (value.length <= 4) return '****';
+  if (value.length <= 7) {
+    return '${value.substring(0, 1)}${'*' * (value.length - 3)}'
+        '${value.substring(value.length - 2)}';
+  }
+  return '${value.substring(0, 3)}${'*' * (value.length - 6)}'
+      '${value.substring(value.length - 3)}';
+}
+
 class LogEntry {
   final DateTime time;
   final String title;
@@ -136,6 +149,11 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
 
   final List<LogEntry> _logs = [];
 
+  /// Single persistent gateway client for the page's lifetime; its inner
+  /// HTTP client is closed in [dispose].
+  late final GatewayClient _client = GatewayClient(
+      baseUrl: AppConfig.baseUrl, gatewayKey: AppConfig.gatewayKey);
+
   /// Effective SIM slot respects the backend master override:
   /// - If backend sets `lockSimSelection == true`, phone selection is disabled
   ///   and `remoteConfig.preferredSimSlot` is enforced.
@@ -156,6 +174,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   @override
   void dispose() {
     _timer?.cancel();
+    _client.dispose();
     super.dispose();
   }
 
@@ -221,8 +240,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     await _saveSettings();
     setState(() => _testing = true);
     try {
-      final client = GatewayClient(
-          baseUrl: AppConfig.baseUrl, gatewayKey: AppConfig.gatewayKey);
+      final client = _client;
       final cfg =
           await client.fetchConfig(deviceName: _deviceName, sims: _sims);
       if (!mounted) return;
@@ -280,8 +298,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     if (!_running || _pollingNow) return;
     _pollingNow = true;
     try {
-      final client = GatewayClient(
-          baseUrl: AppConfig.baseUrl, gatewayKey: AppConfig.gatewayKey);
+      final client = _client;
       final result =
           await client.fetchPending(deviceName: _deviceName, sims: _sims);
 
@@ -315,12 +332,12 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
           );
           if (mounted) setState(() => _sentCount++);
           _addLog(
-            'تم إرسال رسالة إلى ${msg.recipientPhone}',
+            'تم إرسال رسالة إلى ${maskPhoneForLog(msg.recipientPhone)}',
             'من الشريحة ${usedSlot ?? 1} — ${_purposeLabel(msg.purpose)}',
           );
         } catch (e) {
           if (mounted) setState(() => _failedCount++);
-          _addLog('تعذر إرسال رسالة إلى ${msg.recipientPhone}',
+          _addLog('تعذر إرسال رسالة إلى ${maskPhoneForLog(msg.recipientPhone)}',
               'تأكد من الشريحة والرصيد ثم حاول من جديد.',
               isError: true);
           try {
