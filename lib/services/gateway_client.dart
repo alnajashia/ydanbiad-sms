@@ -2,21 +2,48 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'native_sms.dart';
 
-/// Thrown when the system admin has fully blocked this app from
-/// connecting to the server (total stop). The app must stop polling
-/// and sending until the admin allows it again and the user restarts.
-class GatewayBlockedException implements Exception {
-  const GatewayBlockedException();
+/// Why the system admin stopped this device from connecting.
+enum GatewayBlockReason {
+  /// Admin blocked this device (or all devices) from connecting.
+  connectionBlocked,
+
+  /// Admin deleted this device from the system.
+  deviceDeleted,
 }
 
-bool _isBlocked(http.Response res) {
-  if (res.statusCode != 403) return false;
+/// Thrown when the system admin has fully blocked this device from
+/// connecting to the server, or deleted it. The app must stop polling
+/// and sending completely and must not retry on its own; the user can
+/// press «بدء الإرسال» again after the admin allows the connection.
+class GatewayBlockedException implements Exception {
+  final GatewayBlockReason reason;
+
+  const GatewayBlockedException(
+      [this.reason = GatewayBlockReason.connectionBlocked]);
+}
+
+/// Returns the block reason for a 403 gateway response, or null when
+/// the response is not an admin block/delete.
+GatewayBlockReason? _blockReason(http.Response res) {
+  if (res.statusCode != 403) return null;
   try {
     final data = jsonDecode(res.body);
-    return data is Map && data['code'] == 'sms_connection_blocked';
+    if (data is! Map) return null;
+    return switch (data['code']) {
+      'device_deleted' => GatewayBlockReason.deviceDeleted,
+      'connection_blocked' ||
+      'sms_connection_blocked' =>
+        GatewayBlockReason.connectionBlocked,
+      _ => null,
+    };
   } catch (_) {
-    return false;
+    return null;
   }
+}
+
+void _throwIfBlocked(http.Response res) {
+  final reason = _blockReason(res);
+  if (reason != null) throw GatewayBlockedException(reason);
 }
 
 class GatewayConfig {
@@ -78,12 +105,32 @@ class PollResult {
   final GatewayConfig config;
   final List<PendingSms> messages;
 
-  const PollResult({required this.config, required this.messages});
+  /// Device name as set by the system admin, when the server sends it.
+  final String? deviceName;
+
+  const PollResult(
+      {required this.config, required this.messages, this.deviceName});
+}
+
+/// Result of registering this phone as an SMS sending device.
+class DeviceRegistration {
+  /// Device name as set by the system admin (may differ from the
+  /// phone model after the admin renames the device).
+  final String? deviceName;
+
+  /// Effective settings for this device (global + per-device).
+  final GatewayConfig config;
+
+  const DeviceRegistration({required this.config, this.deviceName});
 }
 
 class GatewayClient {
   final String baseUrl;
   final String gatewayKey;
+
+  /// Persistent UUID of this phone, sent as `X-SMS-DEVICE-ID` on every
+  /// gateway request so the server knows which device is calling.
+  String deviceUuid = '';
 
   /// One persistent HTTP client reused for every request (connection
   /// keep-alive across polls) instead of a fresh client per call.
@@ -104,6 +151,7 @@ class GatewayClient {
         'Accept': 'application/json',
         'Content-Type': 'application/json',
         'X-SMS-GATEWAY-KEY': gatewayKey,
+        if (deviceUuid.isNotEmpty) 'X-SMS-DEVICE-ID': deviceUuid,
         'X-Device-Name': deviceName,
       };
 
@@ -116,12 +164,14 @@ class GatewayClient {
       'available_sims': jsonEncode(sims.map((s) => s.toJson()).toList()),
     });
     final res = await _httpClient.get(uri, headers: _headers(deviceName)).timeout(const Duration(seconds: 15));
-    if (_isBlocked(res)) throw const GatewayBlockedException();
+    _throwIfBlocked(res);
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw Exception('HTTP ${res.statusCode}: ${res.body}');
     }
     final data = jsonDecode(res.body) as Map<String, dynamic>;
-    return GatewayConfig.fromJson((data['config'] as Map<String, dynamic>?) ?? const {});
+    return GatewayConfig.fromJson(
+        ((data['config'] ?? data['settings']) as Map<String, dynamic>?) ??
+            const {});
   }
 
   Future<PollResult> fetchPending({
@@ -135,18 +185,79 @@ class GatewayClient {
       'available_sims': jsonEncode(sims.map((s) => s.toJson()).toList()),
     });
     final res = await _httpClient.get(uri, headers: _headers(deviceName)).timeout(const Duration(seconds: 15));
-    if (_isBlocked(res)) throw const GatewayBlockedException();
+    _throwIfBlocked(res);
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw Exception('HTTP ${res.statusCode}: ${res.body}');
     }
     final data = jsonDecode(res.body) as Map<String, dynamic>;
-    final cfg = GatewayConfig.fromJson((data['config'] as Map<String, dynamic>?) ?? const {});
+    final cfg = GatewayConfig.fromJson(
+        ((data['config'] ?? data['settings']) as Map<String, dynamic>?) ??
+            const {});
+    final device = data['device'] as Map<String, dynamic>?;
     final rawList = (data['messages'] as List<dynamic>?) ?? const [];
     final msgs = rawList
         .whereType<Map<String, dynamic>>()
         .map(PendingSms.fromJson)
         .toList();
-    return PollResult(config: cfg, messages: msgs);
+    return PollResult(
+      config: cfg,
+      messages: msgs,
+      deviceName: (device?['name'] as String?)?.trim(),
+    );
+  }
+
+  /// Registers this phone as an SMS sending device (or refreshes its
+  /// registration) and returns the effective settings for it.
+  ///
+  /// Throws [GatewayBlockedException] when the admin deleted this
+  /// device or blocked its connection.
+  Future<DeviceRegistration> registerDevice({
+    required String deviceName,
+    required List<SimCardInfo> sims,
+    String appVersion = '1.0.0',
+  }) async {
+    final uri = Uri.parse('$baseUrl/sms-gateway/devices/register');
+    final payload = <String, dynamic>{
+      'device_uuid': deviceUuid,
+      'name': deviceName,
+      'available_sims': sims.map((s) => s.toJson()).toList(),
+      'app_version': appVersion,
+      'platform': 'android',
+    };
+    final res = await _httpClient
+        .post(uri, headers: _headers(deviceName), body: jsonEncode(payload))
+        .timeout(const Duration(seconds: 15));
+    _throwIfBlocked(res);
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw Exception('Register HTTP ${res.statusCode}');
+    }
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final device = data['device'] as Map<String, dynamic>?;
+    final settings =
+        ((data['settings'] ?? data['config']) as Map<String, dynamic>?) ??
+            const <String, dynamic>{};
+    var config = GatewayConfig.fromJson(settings);
+    // The device row itself may carry the per-device switch; sending is
+    // allowed only when both the effective settings and the device are
+    // enabled.
+    if (device?['enabled'] == false && config.enabled) {
+      config = GatewayConfig(
+        enabled: false,
+        connectionBlocked: config.connectionBlocked,
+        preferredSimSlot: config.preferredSimSlot,
+        lockSimSelection: config.lockSimSelection,
+        pollIntervalSeconds: config.pollIntervalSeconds,
+        sendDelayMs: config.sendDelayMs,
+      );
+    }
+    if (device?['connection_blocked'] == true || config.connectionBlocked) {
+      throw const GatewayBlockedException();
+    }
+    final name = (device?['name'] as String?)?.trim();
+    return DeviceRegistration(
+      config: config,
+      deviceName: (name == null || name.isEmpty) ? null : name,
+    );
   }
 
   Future<void> reportResult({
@@ -165,7 +276,7 @@ class GatewayClient {
     final res = await _httpClient
         .post(uri, headers: _headers(deviceName), body: jsonEncode(payload))
         .timeout(const Duration(seconds: 15));
-    if (_isBlocked(res)) throw const GatewayBlockedException();
+    _throwIfBlocked(res);
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw Exception('Report HTTP ${res.statusCode}');
     }
