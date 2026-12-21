@@ -14,9 +14,9 @@ enum GatewayBlockReason {
 }
 
 /// Thrown when the system admin has fully blocked this device from
-/// connecting to the server, or deleted it. The app must stop polling
-/// and sending completely and must not retry on its own; the user can
-/// press «بدء الإرسال» again after the admin allows the connection.
+/// connecting to the server, or deleted it. Sending pauses, but the
+/// enabled intent stays on: the background loop re-checks every few
+/// minutes and resumes by itself when the admin allows it again.
 class GatewayBlockedException implements Exception {
   final GatewayBlockReason reason;
 
@@ -38,7 +38,7 @@ String gatewayBlockedMessageArabic(
   String? serverMessage,
 }) {
   const action =
-      'لن يتصل التطبيق بالنظام ولن يرسل أي رسالة حتى يسمح مدير النظام من جديد، ثم اضغط «بدء الإرسال».';
+      'لن يرسل التطبيق أي رسالة حتى يسمح مدير النظام من جديد، وعندها سيستأنف الإرسال وحده دون الضغط على أي زر.';
   if (serverMessage != null && serverMessage.isNotEmpty) {
     return '$serverMessage\n$action';
   }
