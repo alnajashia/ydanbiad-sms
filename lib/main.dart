@@ -5,13 +5,21 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'config.dart';
 import 'services/device_identity.dart';
 import 'services/gateway_client.dart';
+import 'services/background_runner.dart' as background;
 import 'services/native_sms.dart';
+import 'services/sending_state.dart';
 import 'widgets/app_lottie.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const YdanSmsSenderApp());
 }
+
+/// Headless entry point for the permanent foreground service. The
+/// poll/send loop lives there, not in the UI, so leaving or killing
+/// the app never stops sending.
+@pragma('vm:entry-point')
+Future<void> smsBackgroundMain() => background.smsBackgroundMain();
 
 class YdanSmsSenderApp extends StatefulWidget {
   const YdanSmsSenderApp({super.key});
@@ -136,13 +144,13 @@ class GatewayHomePage extends StatefulWidget {
   State<GatewayHomePage> createState() => _GatewayHomePageState();
 }
 
-class _GatewayHomePageState extends State<GatewayHomePage> {
-  static const _kLocalSim = 'sms_gw_local_sim';
+class _GatewayHomePageState extends State<GatewayHomePage>
+    with WidgetsBindingObserver {
+  static const _kLocalSim = kLocalSimSlot;
 
   bool _hasPerms = false;
   bool _batteryOk = false;
   bool _running = false;
-  bool _pollingNow = false;
   bool _testing = false;
   bool _blockedByAdmin = false;
   bool _deletedByAdmin = false;
@@ -158,7 +166,6 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   DateTime? _rateLimitUntil;
   Timer? _rateLimitTimer;
   String? _rateLimitServerMessage;
-  int _pollCount = 0;
 
   /// Session state: the device may not send until a correct staff
   /// login AND approval by the system admin.
@@ -196,7 +203,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   int _sentCount = 0;
   int _failedCount = 0;
   DateTime? _lastPollAt;
-  Timer? _timer;
+  Timer? _statusTimer;
 
   final List<LogEntry> _logs = [];
 
@@ -221,12 +228,48 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _init();
+    // Refresh the background loop's counters/status while the screen
+    // is visible only; nothing polls the network from the UI.
+    _statusTimer = Timer.periodic(
+      const Duration(seconds: 10),
+      (_) => _refreshBackgroundStatus(),
+    );
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _refreshBackgroundStatus();
+      if (_running) {
+        // Enabled once = enabled forever: re-assert the service on
+        // every return to the app, no button press needed.
+        NativeSmsBridge.startForegroundService();
+      }
+    }
+  }
+
+  Future<void> _refreshBackgroundStatus() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    if (!mounted) return;
+    final enabled = prefs.getBool(kSendingEnabled) ?? false;
+    final lastPollMs = prefs.getInt(kLastPollAtMs);
+    setState(() {
+      _running = enabled;
+      _sentCount = prefs.getInt(kSentCount) ?? _sentCount;
+      _failedCount = prefs.getInt(kFailedCount) ?? _failedCount;
+      if (lastPollMs != null) {
+        _lastPollAt = DateTime.fromMillisecondsSinceEpoch(lastPollMs);
+      }
+    });
   }
 
   @override
   void dispose() {
-    _timer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _statusTimer?.cancel();
     _approvalTimer?.cancel();
     _loginWaitTimer?.cancel();
     _rateLimitTimer?.cancel();
@@ -240,6 +283,18 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     _client.deviceUuid = await DeviceIdentity.loadOrCreate();
     final prefs = await SharedPreferences.getInstance();
     final savedSim = prefs.getInt(_kLocalSim);
+    final sendingEnabled = prefs.getBool(kSendingEnabled) ?? false;
+    _sentCount = prefs.getInt(kSentCount) ?? 0;
+    _failedCount = prefs.getInt(kFailedCount) ?? 0;
+    final lastPollMs = prefs.getInt(kLastPollAtMs);
+    if (lastPollMs != null) {
+      _lastPollAt = DateTime.fromMillisecondsSinceEpoch(lastPollMs);
+    }
+    if (sendingEnabled) {
+      // Pressed once in the past: resume by itself, forever.
+      _running = true;
+      await NativeSmsBridge.startForegroundService();
+    }
 
     if (savedSim == 1 || savedSim == 2) _localSimSlot = savedSim!;
 
@@ -329,13 +384,11 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
 
   Future<void> _handleAuth(GatewayAuthException e) async {
     if (e.kind != GatewayAuthKind.pendingApproval) _clearRateLimit();
-    _timer?.cancel();
-    _timer = null;
-    await NativeSmsBridge.stopForegroundService();
+    // The permanent background loop keeps the enabled intent and
+    // retries quietly; approval/login resumes sending by itself.
     if (!mounted) return;
     if (e.kind == GatewayAuthKind.pendingApproval) {
       setState(() {
-        _running = false;
         _approved = false;
         _pendingApproval = true;
       });
@@ -353,7 +406,6 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
       }
       if (!mounted) return;
       setState(() {
-        _running = false;
         _approved = false;
         _pendingApproval = false;
         _loginError = gatewayAuthMessage(
@@ -395,7 +447,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
         });
         _addLog(
           'تمت الموافقة على هذا الجهاز',
-          'يمكنك الآن الضغط على «بدء الإرسال».',
+          'سيبدأ الإرسال وحده إن كان مفعّلاً، أو اضغط «بدء الإرسال» مرة واحدة ليبقى مفعّلاً دائماً.',
         );
       }
     } on GatewayRateLimitException catch (e) {
@@ -503,10 +555,8 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
           : loginWaitRemainingSeconds(until, DateTime.now());
       if (remaining <= 0) {
         setState(_clearRateLimit);
-        if (_running) {
-          _pollOnce();
-          _scheduleNextPoll();
-        } else if (_pendingApproval) {
+        // The background loop resumes polling by itself.
+        if (_pendingApproval) {
           _checkApproval();
         }
       } else if (remaining != _rateLimitSeconds) {
@@ -577,8 +627,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
   }
 
   Future<void> _logout() async {
-    _timer?.cancel();
-    _timer = null;
+    // Logout is the one explicit stop for permanent sending.
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(kSendingEnabled, false);
     _approvalTimer?.cancel();
     _loginWaitTimer?.cancel();
     _loginWaitTimer = null;
@@ -641,22 +692,19 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     );
   }
 
-  /// Total stop by the system admin: stop polling and the foreground
-  /// service completely, with no automatic retry. The start button
-  /// returns so the user can try again after the admin unblocks the
-  /// device (a deleted device registers again as a new device).
+  /// Admin block/delete: sending pauses, but the enabled intent
+  /// stays on and the background loop resumes by itself when the
+  /// admin unblocks the device. No button press is ever needed.
   Future<void> _handleBlockedByAdmin(
     GatewayBlockReason reason, {
     String? serverMessage,
   }) async {
     _clearRateLimit();
-    _timer?.cancel();
-    _timer = null;
-    await NativeSmsBridge.stopForegroundService();
+    // Keep the enabled intent: the background loop re-checks every
+    // five minutes and resumes by itself when the admin unblocks.
     if (!mounted) return;
     final deleted = reason == GatewayBlockReason.deviceDeleted;
     setState(() {
-      _running = false;
       _blockedByAdmin = true;
       _deletedByAdmin = deleted;
       _blockedServerMessage = serverMessage;
@@ -719,24 +767,31 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
     }
   }
 
+  /// One press enables sending forever. The intent is persisted
+  /// before anything else, the foreground service owns the loop,
+  /// and leaving/killing/rebooting never needs this button again.
+  /// Only logout turns it off.
   Future<void> _toggleGateway() async {
-    if (_running) {
-      _timer?.cancel();
-      _timer = null;
-      await NativeSmsBridge.stopForegroundService();
-      if (!mounted) return;
-      setState(() => _running = false);
-      _addLog('توقف الإرسال', 'لن تُرسل رسائل جديدة حتى تشغّله من جديد.');
-      return;
-    }
-
-    if (_rateLimitSeconds > 0) return; // countdown on screen says when
+    if (_running) return;
     if (!_hasPerms) {
       await _requestPermissions();
       if (!_hasPerms) return;
     }
 
     await _saveSettings();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(kSendingEnabled, true);
+    await NativeSmsBridge.startForegroundService();
+    if (!mounted) return;
+    setState(() => _running = true);
+    _addLog(
+      'بدأ الإرسال دائماً',
+      'سيبقى الإرسال مفعّلاً حتى بعد الخروج من التطبيق أو إعادة تشغيل الهاتف، ولن تحتاج الضغط من جديد.',
+    );
+
+    // Immediate registration check for honest on-screen feedback;
+    // whatever it says, the persisted intent stays on and the
+    // background loop resumes by itself when allowed.
     try {
       final registration = await _client.registerDevice(
         deviceName: _deviceName,
@@ -749,173 +804,8 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
         await _handleAuth(
           const GatewayAuthException(GatewayAuthKind.pendingApproval),
         );
-        return;
       }
     } on GatewayRateLimitException catch (e) {
-      _handleRateLimit(e);
-      return;
-    } on GatewayBlockedException catch (e) {
-      await _handleBlockedByAdmin(e.reason, serverMessage: e.serverMessage);
-      return;
-    } on GatewayAuthException catch (e) {
-      await _handleAuth(e);
-      return;
-    } catch (e) {
-      _addLog(
-        gatewayErrorTitleArabic(e),
-        gatewayErrorMessageArabic(e),
-        isError: true,
-      );
-      return;
-    }
-    await NativeSmsBridge.startForegroundService();
-    setState(() => _running = true);
-    _addLog(
-        'بدأ الإرسال',
-        _remoteConfig.enabled
-            ? 'سيُرسل الهاتف الرسائل الجديدة تلقائياً.'
-          : 'الإرسال موقوف من مدير النظام لهذا الجهاز، وسيبدأ وحده عند السماح به.',
-    );
-
-    await _pollOnce();
-    _scheduleNextPoll();
-  }
-
-  void _scheduleNextPoll() {
-    _timer?.cancel();
-    if (!_running) return;
-    // Never poll inside a rate-limit wait: the countdown timer
-    // resumes polling itself the second the wait ends.
-    final delay = _rateLimitSeconds > 0
-        ? _rateLimitSeconds + 1
-        : _remoteConfig.pollIntervalSeconds;
-    _timer = Timer(Duration(seconds: delay), () async {
-      await _pollOnce();
-      _scheduleNextPoll();
-    });
-  }
-
-  Future<void> _pollOnce() async {
-    if (!_running || _pollingNow || _rateLimitSeconds > 0) return;
-    _pollingNow = true;
-    try {
-      final client = _client;
-      final result = await client.fetchPending(
-        deviceName: _deviceName,
-        sims: _sims,
-      );
-
-      if (mounted) {
-        setState(() {
-          _remoteConfig = result.config;
-          _lastPollAt = DateTime.now();
-          _blockedByAdmin = false;
-          _deletedByAdmin = false;
-          _blockedServerMessage = null;
-          if (result.deviceName != null && result.deviceName!.isNotEmpty) {
-            _displayName = result.deviceName;
-          }
-        });
-      }
-
-      // Periodic re-registration keeps this device present in the
-      // system and picks up an admin rename or re-enable even while
-      // sending is paused for this device.
-      _pollCount++;
-      if (_pollCount % 20 == 0) {
-        final registration = await client.registerDevice(
-          deviceName: _deviceName,
-          sims: _sims,
-        );
-        _applyRegistration(registration);
-      }
-
-      if (!result.config.enabled || result.messages.isEmpty) {
-        return;
-      }
-
-      for (var i = 0; i < result.messages.length; i++) {
-        if (!_running) break;
-        final msg = result.messages[i];
-        final targetSlot = _effectiveSimSlot;
-
-        // Sending from the SIM and confirming to the system are
-        // different steps with different failures: a throttled or
-        // refused confirmation must never mark a sent message as
-        // failed, and must never trigger a second report.
-        int? usedSlot;
-        try {
-          usedSlot = await NativeSmsBridge.sendSms(
-            phone: msg.recipientPhone,
-            body: msg.body,
-            simSlot: targetSlot,
-          );
-        } catch (e) {
-          if (mounted) setState(() => _failedCount++);
-          _addLog(
-            'تعذر إرسال رسالة إلى ${maskPhoneForLog(msg.recipientPhone)}',
-            'تأكد من الشريحة والرصيد ثم حاول من جديد.',
-            isError: true,
-          );
-          try {
-            await client.reportResult(
-              messageId: msg.id,
-              sent: false,
-              deviceName: _deviceName,
-              simSlot: targetSlot,
-              error: e.toString(),
-            );
-          } on GatewayBlockedException {
-            rethrow;
-          } on GatewayRateLimitException {
-            rethrow;
-          } on GatewayAuthException {
-            rethrow;
-          } catch (reportError) {
-            _addLog(
-              'تعذر تأكيد نتيجة رسالة للنظام',
-              gatewayErrorMessageArabic(reportError),
-              isError: true,
-            );
-          }
-          continue;
-        }
-        if (mounted) setState(() => _sentCount++);
-        try {
-          await client.reportResult(
-            messageId: msg.id,
-            sent: true,
-            deviceName: _deviceName,
-            simSlot: usedSlot,
-          );
-          _addLog(
-            'تم إرسال رسالة إلى ${maskPhoneForLog(msg.recipientPhone)}',
-            'من الشريحة ${usedSlot ?? 1} — ${_purposeLabel(msg.purpose)}',
-          );
-        } on GatewayBlockedException {
-          rethrow;
-        } on GatewayRateLimitException {
-          rethrow;
-        } on GatewayAuthException {
-          rethrow;
-        } catch (e) {
-          _addLog(
-            'أُرسلت رسالة إلى ${maskPhoneForLog(msg.recipientPhone)} لكن تعذر تأكيدها للنظام',
-            '${gatewayErrorMessageArabic(e)} إذا وصلت الرسالة مرة أخرى راجع مدير النظام.',
-            isError: true,
-            );
-        }
-
-        if (i < result.messages.length - 1) {
-          await Future.delayed(
-            Duration(milliseconds: _remoteConfig.sendDelayMs),
-          );
-        }
-      }
-    } on GatewayRateLimitException catch (e) {
-      // Pause polling for the whole wait; the countdown resumes it.
-      _timer?.cancel();
-      _timer = null;
       _handleRateLimit(e);
     } on GatewayBlockedException catch (e) {
       await _handleBlockedByAdmin(e.reason, serverMessage: e.serverMessage);
@@ -927,18 +817,9 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
         '${gatewayErrorMessageArabic(e)} سيحاول الهاتف من جديد تلقائياً.',
         isError: true,
       );
-    } finally {
-      _pollingNow = false;
     }
   }
 
-  String _purposeLabel(String purpose) => switch (purpose) {
-        'otp' || 'registration_otp' || 'forgot_password' => 'رمز تحقق',
-        'gateway_test' || 'test' => 'رسالة تجريبية',
-        'shipment_status' => 'تحديث حالة شحنة',
-        'account_activated' => 'تفعيل حساب',
-        _ => 'رسالة من النظام',
-      };
 
   String _simLabel(int slot) {
     final match = _sims.where((s) => s.slot == slot).toList();
@@ -1449,7 +1330,7 @@ class _GatewayHomePageState extends State<GatewayHomePage> {
                     ),
                     Text(
                         _remoteConfig.enabled
-                            ? 'الإرسال يعمل الآن'
+                            ? 'الإرسال مفعّل دائماً ويعمل الآن'
                             : 'متصل — بانتظار سماح مدير النظام',
                         textAlign: TextAlign.center,
                         style: TextStyle(

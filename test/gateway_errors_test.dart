@@ -356,7 +356,7 @@ void main() {
           isA<GatewayBlockedException>().having(
             (e) => gatewayErrorMessageArabic(e),
             'message',
-            allOf(contains('حتى إشعار آخر'), contains('بدء الإرسال')),
+            allOf(contains('حتى إشعار آخر'), contains('سيستأنف الإرسال وحده')),
           ),
         ),
       );
